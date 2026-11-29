@@ -321,6 +321,9 @@ private final class PhysicalControllerManager {
     private let lock = NSRecursiveLock()
     private var filteredJoyConPositions: [Int: SIMD3<Float>] = [:]
     private var filteredJoyConRotations: [Int: simd_quatf] = [:]
+    // Keep controller pose ownership stable through brief optical hand-tracking dropouts.
+    // A missing hand must not cause the controller to jump to an HMD-relative fallback.
+    private var lastOpticalHandPoseTime: [Int: TimeInterval] = [:]
     private var sentProfiles: Set<Int> = []
     private var lastValues: [String: Float] = [:]
     private var observers: [NSObjectProtocol] = []
@@ -570,8 +573,9 @@ private final class PhysicalControllerManager {
             let worldRotation: simd_quatf
 
             if let hand = detectedHand {
-                // Vision landmarks are the sole source of Joy-Con pose.
-                // A short slerp/position blend removes frame-to-frame landmark noise.
+                // Optical hand data updates the pose, but does not change the
+                // controller's identity or input source. Smooth reacquisition from
+                // the last stable pose instead of alternating pose sources.
                 let targetPosition = hand.controllerPosition
                 let targetRotation = hand.controllerOrientation
                 let previousPosition = filteredJoyConPositions[slot] ?? targetPosition
@@ -580,11 +584,17 @@ private final class PhysicalControllerManager {
                 let nextRotation = simd_normalize(simd_slerp(previousRotation, targetRotation, 0.42))
                 filteredJoyConPositions[slot] = nextPosition
                 filteredJoyConRotations[slot] = nextRotation
+                lastOpticalHandPoseTime[slot] = CACurrentMediaTime()
                 worldPosition = nextPosition
                 worldRotation = nextRotation
+            } else if filteredJoyConPositions[slot] != nil {
+                // Hold the last known pose on temporary hand loss. Previously this
+                // branch immediately switched to an HMD-relative arm pose, causing
+                // visible controller/hand toggling whenever detection flickered.
+                worldPosition = filteredJoyConPositions[slot]!
+                worldRotation = filteredJoyConRotations[slot] ?? head
             } else {
-                // No gyro fallback: use a conservative HMD-relative arm pose until
-                // the camera reacquires the corresponding gripping hand.
+                // No optical pose has ever been acquired: seed a stable neutral pose.
                 let localOffset = SIMD3<Float>(slot == 0 ? -0.22 : 0.22, -0.20, -0.32)
                 worldPosition = headPoint + simd_act(head, localOffset)
                 worldRotation = simd_normalize(head * simd_quatf(
