@@ -345,6 +345,14 @@ final class HandTrackingManager {
               points["littleMCP"] != nil,
               confidenceCount >= 12 else { return nil }
 
+        let side: String
+        switch observation.chirality {
+        case .left: side = "left"
+        case .right: side = "right"
+        @unknown default: side = "unknown"
+        }
+        completeMissingLandmarks(&points, side: side)
+
         let curls: [String: Float] = [
             "thumb": curl(points["thumbCMC"], points["thumbMP"], points["thumbIP"]),
             "index": curl(points["indexMCP"], points["indexPIP"], points["indexDIP"]),
@@ -352,13 +360,6 @@ final class HandTrackingManager {
             "ring": curl(points["ringMCP"], points["ringPIP"], points["ringDIP"]),
             "little": curl(points["littleMCP"], points["littlePIP"], points["littleDIP"])
         ]
-
-        let side: String
-        switch observation.chirality {
-        case .left: side = "left"
-        case .right: side = "right"
-        @unknown default: side = "unknown"
-        }
 
         // Smooth screen-space landmarks as well as 3D positions; the renderer
         // and the ALVR skeleton therefore share the same filtered motion.
@@ -514,6 +515,56 @@ final class HandTrackingManager {
             .assumingMemoryBound(to: Float32.self)
         let value = row[x]
         return value.isFinite && value > 0.08 && value < 3.0 ? value : nil
+    }
+
+    private func completeMissingLandmarks(_ points: inout [String: SIMD2<Float>], side: String) {
+        guard let wrist = points["wrist"],
+              let index = points["indexMCP"],
+              let little = points["littleMCP"] else { return }
+
+        let span = little - index
+        if points["middleMCP"] == nil { points["middleMCP"] = index + span * 0.58 }
+        if points["ringMCP"] == nil { points["ringMCP"] = index + span * 0.82 }
+
+        func completeFinger(_ prefix: String, base: SIMD2<Float>, fallbackDirection: SIMD2<Float>) {
+            let pipName = "\(prefix)PIP"
+            let dipName = "\(prefix)DIP"
+            let tipName = "\(prefix)Tip"
+
+            let direction: SIMD2<Float>
+            if let tip = points[tipName], simd_distance(base, tip) > 0.015 {
+                direction = tip - base
+            } else if let dip = points[dipName], simd_distance(base, dip) > 0.01 {
+                direction = dip - base
+            } else if let pip = points[pipName], simd_distance(base, pip) > 0.01 {
+                direction = pip - base
+            } else {
+                direction = fallbackDirection
+            }
+
+            let safeDirection = simd_length(direction) > 0.0001
+                ? simd_normalize(direction)
+                : SIMD2<Float>(0, 1)
+
+            if points[tipName] == nil {
+                let anchor = points[dipName] ?? points[pipName] ?? base
+                points[tipName] = anchor + safeDirection * 0.035
+            }
+            guard let tip = points[tipName] else { return }
+            if points[pipName] == nil { points[pipName] = base + (tip - base) * 0.42 }
+            if points[dipName] == nil { points[dipName] = base + (tip - base) * 0.72 }
+        }
+
+        completeFinger("index", base: index, fallbackDirection: SIMD2<Float>(0, 1))
+        completeFinger("middle", base: points["middleMCP"] ?? index + span * 0.58, fallbackDirection: SIMD2<Float>(0, 1))
+        completeFinger("ring", base: points["ringMCP"] ?? index + span * 0.82, fallbackDirection: SIMD2<Float>(0, 1))
+        completeFinger("little", base: little, fallbackDirection: SIMD2<Float>(0, 1))
+
+        let thumbCMC = points["thumbCMC"] ?? wrist + (index - wrist) * 0.28
+        points["thumbCMC"] = thumbCMC
+        let thumbFallback = SIMD2<Float>(side == "left" ? -0.07 : 0.07, 0.025)
+        completeFinger("thumb", base: thumbCMC, fallbackDirection: thumbFallback)
+        if points["thumbMP"] == nil { points["thumbMP"] = thumbCMC + (points["thumbTip"]! - thumbCMC) * 0.35 }
     }
 
     /// 0 = extended, 1 = curled.
