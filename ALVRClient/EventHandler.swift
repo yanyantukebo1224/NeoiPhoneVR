@@ -222,13 +222,15 @@ class EventHandler: ObservableObject {
                             linear_velocity: (0, 0, 0),
                             angular_velocity: (0, 0, 0)
                         )]
+                        // Use one timestamp-consistent camera snapshot for both Joy-Con poses
+                        // and the ALVR finger skeleton. Joy-Con IMU attitude is deliberately ignored.
+                        let handSnapshot = worldTracker.getHandTrackingSnapshot()
                         deviceMotions.append(contentsOf: PhysicalControllerManager.shared.deviceMotions(
                             headPosition: headPosition,
-                            headRotation: headRotation
+                            headRotation: headRotation,
+                            handSnapshot: handSnapshot
                         ))
 
-                        // Controller motion and hand skeletons are intentionally independent.
-                        let handSnapshot = worldTracker.getHandTrackingSnapshot()
                         let handPointers = UnsafeMutablePointer<UnsafePointer<AlvrPose>?>.allocate(capacity: 2)
                         handPointers.initialize(repeating: nil, count: 2)
                         var allocatedHandBuffers: [UnsafeMutablePointer<AlvrPose>] = []
@@ -317,8 +319,8 @@ class EventHandler: ObservableObject {
 private final class PhysicalControllerManager {
     static let shared = PhysicalControllerManager()
     private let lock = NSRecursiveLock()
-    private var referenceAttitudes: [ObjectIdentifier: simd_quatf] = [:]
-    private var filteredAttitudes: [ObjectIdentifier: simd_quatf] = [:]
+    private var filteredJoyConPositions: [Int: SIMD3<Float>] = [:]
+    private var filteredJoyConRotations: [Int: simd_quatf] = [:]
     private var sentProfiles: Set<Int> = []
     private var lastValues: [String: Float] = [:]
     private var observers: [NSObjectProtocol] = []
@@ -344,8 +346,10 @@ private final class PhysicalControllerManager {
             }
         }
         let active = Set(connected.map { ObjectIdentifier($0) })
-        referenceAttitudes = referenceAttitudes.filter { active.contains($0.key) }
-        filteredAttitudes = filteredAttitudes.filter { active.contains($0.key) }
+        if connected.isEmpty {
+            filteredJoyConPositions.removeAll()
+            filteredJoyConRotations.removeAll()
+        }
     }
 
     private func pathID(_ path: String) -> UInt64 {
@@ -407,21 +411,39 @@ private final class PhysicalControllerManager {
         }
     }
 
-    private func sendGamepadInputs(_ controllers: [GCController]) {
-        let ordered = controllers
-            .filter { $0.extendedGamepad != nil }
-            .sorted {
-                let a = $0.playerIndex.rawValue
-                let b = $1.playerIndex.rawValue
-                if a == GCControllerPlayerIndex.indexUnset.rawValue { return false }
-                if b == GCControllerPlayerIndex.indexUnset.rawValue { return true }
-                return a < b
-            }
-        guard let first = ordered.first?.extendedGamepad else { return }
+    private func joyConSide(_ controller: GCController) -> Int? {
+        let name = String(describing: controller.vendorName).lowercased()
+        guard name.contains("joy-con") || name.contains("joycon") else { return nil }
+        if name.contains("(l)") || name.contains("left") { return 0 }
+        if name.contains("(r)") || name.contains("right") { return 1 }
+        return nil
+    }
 
+    private func sendGamepadInputs(_ controllers: [GCController]) {
+        let pads = controllers.filter { $0.extendedGamepad != nil }
+        guard !pads.isEmpty else { return }
+
+        let joyCons = pads.filter { joyConSide($0) != nil }
+        if !joyCons.isEmpty {
+            // Split Joy-Cons are independent physical devices. Never mirror one
+            // half's inputs into both virtual hands.
+            for controller in joyCons {
+                guard let pad = controller.extendedGamepad,
+                      let side = joyConSide(controller) else { continue }
+                sendHandInputs(pad, slot: side)
+            }
+            return
+        }
+
+        let ordered = pads.sorted {
+            let a = $0.playerIndex.rawValue
+            let b = $1.playerIndex.rawValue
+            if a == GCControllerPlayerIndex.indexUnset.rawValue { return false }
+            if b == GCControllerPlayerIndex.indexUnset.rawValue { return true }
+            return a < b
+        }
+        guard let first = ordered.first?.extendedGamepad else { return }
         if ordered.count == 1 {
-            // A single standard gamepad represents a pair of virtual hands:
-            // left controls drive the left hand, right controls drive the right.
             sendHandInputs(first, slot: 0)
             sendHandInputs(first, slot: 1)
         } else {
@@ -433,7 +455,11 @@ private final class PhysicalControllerManager {
         }
     }
 
-    func deviceMotions(headPosition: (Float, Float, Float), headRotation: CMQuaternion) -> [AlvrDeviceMotion] {
+    func deviceMotions(
+        headPosition: (Float, Float, Float),
+        headRotation: CMQuaternion,
+        handSnapshot: HandTrackingSnapshot
+    ) -> [AlvrDeviceMotion] {
         lock.lock()
         defer { lock.unlock() }
         let controllers = GCController.controllers()
@@ -446,53 +472,67 @@ private final class PhysicalControllerManager {
         ))
         let headPoint = SIMD3<Float>(headPosition.0, headPosition.1, headPosition.2)
         let profileID = pathID("/interaction_profiles/oculus/touch_controller")
-        var motions: [AlvrDeviceMotion] = []
-
-        let motionControllers = controllers.filter { $0.extendedGamepad != nil }
-        let selectedControllers: [(GCController, Int)]
-        if motionControllers.count == 1 {
-            // One gamepad supplies both hand poses; both remain independently addressable.
-            selectedControllers = [(motionControllers[0], 0), (motionControllers[0], 1)]
+        let joyCons = controllers.filter { $0.extendedGamepad != nil && joyConSide($0) != nil }
+        let selected: [(GCController, Int)]
+        if !joyCons.isEmpty {
+            selected = joyCons.compactMap { controller in
+                guard let side = joyConSide(controller) else { return nil }
+                return (controller, side)
+            }
         } else {
-            selectedControllers = motionControllers.prefix(2).enumerated().map { index, controller in
-                let slot = controller.playerIndex == .index2 ? 1 : (controller.playerIndex == .index1 ? 0 : index)
-                return (controller, slot)
+            selected = controllers.filter { $0.extendedGamepad != nil }.prefix(2).enumerated().map { index, controller in
+                let side = controller.playerIndex == .index2 ? 1 :
+                    (controller.playerIndex == .index1 ? 0 : index)
+                return (controller, side)
             }
         }
 
-        for (controller, slot) in selectedControllers {
+        var motions: [AlvrDeviceMotion] = []
+        for (_, slot) in selected {
             let deviceID = pathID(slot == 0 ? "/user/hand/left" : "/user/hand/right")
             if !sentProfiles.contains(slot) {
                 alvr_send_active_interaction_profile(deviceID, profileID)
                 sentProfiles.insert(slot)
             }
 
-            var relative = simd_quatf(real: 1, imag: SIMD3<Float>.zero)
-            if let attitude = controller.motion?.attitude {
-                let raw = attitude
-                let current = simd_normalize(simd_quatf(
-                    real: Float(raw.w),
-                    imag: SIMD3<Float>(Float(raw.x), Float(raw.y), Float(raw.z))
+            let detectedHand = handSnapshot.hands.first { $0.chirality == (slot == 0 ? "left" : "right") }
+            let worldPosition: SIMD3<Float>
+            let worldRotation: simd_quatf
+
+            if let hand = detectedHand {
+                // Vision landmarks are the sole source of Joy-Con pose.
+                // A short slerp/position blend removes frame-to-frame landmark noise.
+                let targetPosition = hand.controllerPosition
+                let targetRotation = hand.controllerOrientation
+                let previousPosition = filteredJoyConPositions[slot] ?? targetPosition
+                let previousRotation = filteredJoyConRotations[slot] ?? targetRotation
+                let nextPosition = previousPosition + (targetPosition - previousPosition) * 0.42
+                let nextRotation = simd_normalize(simd_slerp(previousRotation, targetRotation, 0.42))
+                filteredJoyConPositions[slot] = nextPosition
+                filteredJoyConRotations[slot] = nextRotation
+                worldPosition = nextPosition
+                worldRotation = nextRotation
+            } else {
+                // No gyro fallback: use a conservative HMD-relative arm pose until
+                // the camera reacquires the corresponding gripping hand.
+                let localOffset = SIMD3<Float>(slot == 0 ? -0.22 : 0.22, -0.20, -0.32)
+                worldPosition = headPoint + simd_act(head, localOffset)
+                worldRotation = simd_normalize(head * simd_quatf(
+                    angle: slot == 0 ? -0.22 : 0.22,
+                    axis: SIMD3<Float>(0, 1, 0)
                 ))
-                let key = ObjectIdentifier(controller)
-                let reference = referenceAttitudes[key] ?? current
-                referenceAttitudes[key] = reference
-                let target = simd_normalize(simd_inverse(reference) * current)
-                // Smooth sensor noise without adding a long fixed delay.
-                let previous = filteredAttitudes[key] ?? target
-                let filtered = simd_normalize(simd_slerp(previous, target, 0.32))
-                filteredAttitudes[key] = filtered
-                relative = filtered
+                filteredJoyConPositions[slot] = worldPosition
+                filteredJoyConRotations[slot] = worldRotation
             }
 
-            let worldRotation = simd_normalize(head * relative)
-            let localOffset = SIMD3<Float>(slot == 0 ? -0.22 : 0.22, -0.20, -0.32)
-            let worldPosition = headPoint + simd_act(head, localOffset)
             let orientation = AlvrQuat(
                 x: worldRotation.imag.x, y: worldRotation.imag.y,
                 z: worldRotation.imag.z, w: worldRotation.real
             )
-            let pose = AlvrPose(orientation: orientation, position: (worldPosition.x, worldPosition.y, worldPosition.z))
+            let pose = AlvrPose(
+                orientation: orientation,
+                position: (worldPosition.x, worldPosition.y, worldPosition.z)
+            )
             motions.append(AlvrDeviceMotion(
                 device_id: deviceID, pose: pose,
                 linear_velocity: (0, 0, 0), angular_velocity: (0, 0, 0)

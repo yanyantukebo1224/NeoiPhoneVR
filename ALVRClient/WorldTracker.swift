@@ -149,6 +149,9 @@ struct HandTrackingSnapshot {
         let confidence: Float
         let estimatedDepth: Float
         let usedSceneDepth: Bool
+        /// Camera-derived Joy-Con grip pose in the same ARKit world frame as the HMD.
+        let controllerPosition: SIMD3<Float>
+        let controllerOrientation: simd_quatf
     }
 
     let timestamp: TimeInterval
@@ -470,6 +473,19 @@ final class HandTrackingManager {
         else { return nil }
 
         let palm = (wrist + indexMCP + middleMCP + ringMCP + littleMCP) / 5
+        // Camera-derived controller frame: no Joy-Con IMU/attitude is used.
+        // Local +X spans index-to-little finger, +Y points toward the fingers,
+        // and +Z is the palm normal. This frame is stable under finger flexion.
+        let acrossRaw = littleMCP - indexMCP
+        let forwardRaw = middleMCP - wrist
+        let across = simd_length(acrossRaw) > 0.0001
+            ? simd_normalize(acrossRaw) : SIMD3<Float>(1, 0, 0)
+        let forwardProjected = forwardRaw - across * simd_dot(forwardRaw, across)
+        let forward = simd_length(forwardProjected) > 0.0001
+            ? simd_normalize(forwardProjected) : SIMD3<Float>(0, 1, 0)
+        let palmNormal = simd_normalize(simd_cross(across, forward))
+        let controllerBasis = simd_float3x3(columns: (across, palmNormal, -forward))
+        let controllerOrientation = simd_normalize(simd_quatf(controllerBasis))
         let indexMetacarpal = wrist + (indexMCP - wrist) * 0.55
         let middleMetacarpal = wrist + (middleMCP - wrist) * 0.62
         let ringMetacarpal = wrist + (ringMCP - wrist) * 0.62
@@ -509,7 +525,9 @@ final class HandTrackingManager {
             fingerCurl: curls,
             confidence: confidenceTotal / confidenceCount,
             estimatedDepth: depthCount > 0 ? depthSum / depthCount : fallbackDepth,
-            usedSceneDepth: hasSceneDepth
+            usedSceneDepth: hasSceneDepth,
+            controllerPosition: palm + forward * 0.035,
+            controllerOrientation: controllerOrientation
         )
     }
 
