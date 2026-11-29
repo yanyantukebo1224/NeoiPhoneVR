@@ -17,6 +17,8 @@ final class WorldTracker: NSObject, ARSessionDelegate {
 
     private var position: (Float, Float, Float) = (0, 1.6, 0)
     private var rotation: CMQuaternion = CMQuaternion(x: 0, y: 0, z: 0, w: 1)
+    private var rawRotation = simd_quatf(real: 1, imag: SIMD3<Float>.zero)
+    private var rotationOffset = simd_quatf(real: 1, imag: SIMD3<Float>.zero)
     private let poseLock = NSLock()
     private let isTrackOrientation: Bool
     private let isTrackPosition: Bool
@@ -66,7 +68,11 @@ final class WorldTracker: NSObject, ARSessionDelegate {
         var nextPosition: (Float, Float, Float)?
         if isTrackOrientation {
             let q = simd_normalize(simd_quatf(frame.camera.transform))
-            nextRotation = CMQuaternion(x: Double(q.imag.x), y: Double(q.imag.y), z: Double(q.imag.z), w: Double(q.real))
+            poseLock.lock()
+            rawRotation = q
+            let recentered = simd_normalize(rotationOffset * q)
+            poseLock.unlock()
+            nextRotation = CMQuaternion(x: Double(recentered.imag.x), y: Double(recentered.imag.y), z: Double(recentered.imag.z), w: Double(recentered.real))
         }
         if isTrackPosition {
             let p = frame.camera.transform.columns.3
@@ -102,6 +108,15 @@ final class WorldTracker: NSObject, ARSessionDelegate {
             self?.arSession.pause()
             self?.handTracker.reset()
         }
+    }
+
+    /// Recenter the current headset orientation as the new forward direction.
+    /// Tracking remains live; only the reference frame changes.
+    func resetOrientation() {
+        poseLock.lock()
+        rotationOffset = simd_normalize(simd_inverse(rawRotation))
+        rotation = CMQuaternion(x: 0, y: 0, z: 0, w: 1)
+        poseLock.unlock()
     }
 
     func getHandTrackingSnapshot() -> HandTrackingSnapshot { handTracker.snapshot() }
@@ -470,7 +485,7 @@ final class HandTrackingManager {
         // ALVR tracking and the headset pose share the ARKit world origin.
         let worldSkeleton = localSkeleton.map { point -> SIMD3<Float> in
             let world = cameraTransform * SIMD4<Float>(point.x, point.y, point.z, 1)
-            return SIMD3<Float>(world.x, world.y + 1.0, world.z)
+            return SIMD3<Float>(world.x, world.y + 1.6, world.z)
         }
 
         // Expire stale filter keys to keep memory bounded during long sessions.

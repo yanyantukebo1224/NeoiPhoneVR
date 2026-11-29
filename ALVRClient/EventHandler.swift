@@ -8,6 +8,7 @@
 import UIKit
 import simd
 import GameController
+import CoreMotion
 
 class EventHandler: ObservableObject {
     enum ConnectionState {
@@ -73,6 +74,10 @@ class EventHandler: ObservableObject {
     }
     
     /// Recreate world tracking with new params
+    func resetOrientation() {
+        worldTracker?.resetOrientation()
+    }
+
     func setWorldTrackingParams(isTrackOrientation: Bool, isTrackPosition: Bool) {
         worldTracker?.stop()
         worldTracker = .init(isTrackOrientation: isTrackOrientation, isTrackPosition: isTrackPosition)
@@ -339,7 +344,9 @@ private final class PhysicalControllerManager {
         sendValue("/user/hand/right/input/squeeze/value", pad.rightShoulder.value, binary: false)
         sendValue("/user/hand/right/input/a/click", pad.buttonA.value, binary: true)
         sendValue("/user/hand/right/input/b/click", pad.buttonB.value, binary: true)
-        sendValue("/user/hand/right/input/system/click", pad.buttonOptions.value, binary: true)
+        if let options = pad.buttonOptions {
+            sendValue("/user/hand/right/input/system/click", options.value, binary: true)
+        }
     }
 
     func deviceMotions(headPosition: (Float, Float, Float), headRotation: CMQuaternion) -> [AlvrDeviceMotion] {
@@ -367,7 +374,7 @@ private final class PhysicalControllerManager {
 
             var relative = simd_quatf(real: 1, imag: SIMD3<Float>.zero)
             if let attitude = controller.motion?.attitude {
-                let raw = attitude.quaternion
+                let raw = attitude
                 let current = simd_normalize(simd_quatf(
                     real: Float(raw.w),
                     imag: SIMD3<Float>(Float(raw.x), Float(raw.y), Float(raw.z))

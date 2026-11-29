@@ -107,7 +107,7 @@ final class Renderer {
             
             lastIpd = 0.063 // What is it
         } else {
-            vtDecompressionSession?.invalidate()
+            if let session = vtDecompressionSession { VTDecompressionSessionInvalidate(session) }
             vtDecompressionSession = nil
             videoFormat = nil
             objc_sync_enter(frameQueueLock)
