@@ -11,6 +11,7 @@ import MetalKit
 import CoreMotion
 import Spatial
 import ARKit
+import simd
 
 // TODO: Move to inside Renderer
 let globalPixelFormat: MTLPixelFormat = .bgra8Unorm_srgb
@@ -504,11 +505,11 @@ final class Renderer {
         let vertices = HandMeshRenderer.makeVertices(snapshot: snapshot)
         guard !vertices.isEmpty else { return }
 
-        let buffer: MTLBuffer? = vertices.withUnsafeBytes { rawBuffer in
-            guard let baseAddress = rawBuffer.baseAddress else { return nil }
+        let buffer: MTLBuffer? = vertices.withUnsafeBufferPointer { pointer in
+            guard let baseAddress = pointer.baseAddress else { return nil }
             return metalDevice.makeBuffer(
                 bytes: baseAddress,
-                length: rawBuffer.count,
+                length: pointer.count * MemoryLayout<HandMeshVertex>.stride,
                 options: .storageModeShared
             )
         }
