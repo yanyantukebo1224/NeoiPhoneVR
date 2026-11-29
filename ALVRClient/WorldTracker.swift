@@ -2,138 +2,122 @@
 //  WorldTracker.swift
 //  ALVRClient
 //
-//  Created by Viktor Varenik on 22.02.2024.
-//
 
 import ARKit
-import CoreMotion\nimport Vision\nimport CoreVideo\nimport simd
-
-final class WorldTracker: NSObject, ARSessionDelegate {
-    private let dispatchQueue: DispatchQueue
-    private let configuration: ARWorldTrackingConfiguration
-    private let arSession: ARSession\n    private let handTracker = HandTrackingManager()
-    
-    #if DEBUG
-    private var lastTickTime: Int64 = 0
-    private var tps = 0
-    #endif
-    
-    // FIXME: Monkey code
-    private var position: (Float, Float, Float) = (Float.zero, Float.zero + 1.6, Float.zero)
-    private var rotation: CMQuaternion = .init()
-    
-    private let isTrackOrientation: Bool
-    private let isTrackPosition: Bool
-    
-    init(isTrackOrientation: Bool, isTrackPosition: Bool) {
-        print("World tracking params: isTrackOrientation: \(isTrackOrientation), isTrackPosition: \(isTrackPosition)")
-        
-        self.isTrackOrientation = isTrackOrientation
-        self.isTrackPosition = isTrackPosition
-        
-        dispatchQueue = .init(label: "ARWorldTrackingSource", qos: .background)
-        
-        configuration = .init()
-        configuration.planeDetection = .horizontal
-        
-        arSession = ARSession()
-        
-        super.init()
-        arSession.delegate = self
-    }
-    
-    func session(_ session: ARSession, didUpdate frame: ARFrame) {\n        handTracker.process(pixelBuffer: frame.capturedImage, timestamp: frame.timestamp)
-        if isTrackOrientation {
-            if let frameEuler = arSession.currentFrame?.camera.eulerAngles {
-                let r = frameEuler
-                
-                // Get quaternion components
-                let cr = cos(r.x * 0.5)
-                let sr = sin(r.x * 0.5)
-                let cp = cos(r.y * 0.5)
-                let sp = sin(r.y * 0.5)
-                let cy = cos(r.z * 0.5)
-                let sy = sin(r.z * 0.5)
-                
-                // Get quaternion values
-                let w = (cr * cp * cy + sr * sp * sy)
-                let x = (sr * cp * cy - cr * sp * sy)
-                let y = (cr * sp * cy + sr * cp * sy)
-                let z = (cr * cp * sy - sr * sp * cy)
-                
-                self.rotation = .init(x: Double(x), y: Double(y), z: Double(z), w: Double(w))
-            }
-        }
-        
-        if isTrackPosition {
-            if let pos = arSession.currentFrame?.camera.transform.columns.3 {
-                self.position = (pos.x, pos.y + 1.0, pos.z)
-            }
-        }
-        
-        #if DEBUG
-        tps += 1
-        if Int64.getCurrentMillis() - lastTickTime > 1000 {
-            lastTickTime = Int64.getCurrentMillis()
-            // print("World tracker tps is \(tps)")
-            tps = 0
-        }
-        #endif
-    }
-    
-    func start() {
-        // Start ar session
-        dispatchQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.arSession.run(self.configuration)
-        }
-    }
-    
-    func stop() {
-        arSession.pause()
-    }
-    
-    /// Latest camera-space hand landmarks and per-finger curl estimates.\n    func getHandTrackingSnapshot() -> HandTrackingSnapshot {\n        return handTracker.snapshot()\n    }\n    \n    /// Get device position
-    func getPosition() -> (Float, Float, Float) {
-        return position
-    }
-    
-    /// Get device euler rotation
-    func getRotation() -> CMQuaternion {
-        return rotation
-    }
-    
-    /// Get device quaterion rotation
-    func getQuaterionRotation() -> AlvrQuat {
-        let r = getRotation()
-        
-        return AlvrQuat.init(x: Float(r.x), y: Float(r.y), z: Float(r.z), w: Float(r.w))
-    }
-}
-
-
+import CoreMotion
 import Vision
 import CoreVideo
 import simd
 
-/// A camera-space hand sample. Coordinates are normalized to [0, 1].
-/// This is intentionally 2D: a monocular RGB camera cannot provide reliable
-/// metric 3D joint positions without an additional depth/pose-estimation stage.
+final class WorldTracker: NSObject, ARSessionDelegate {
+    private let dispatchQueue: DispatchQueue
+    private let configuration: ARWorldTrackingConfiguration
+    private let arSession: ARSession
+    private let handTracker = HandTrackingManager.shared
+
+    #if DEBUG
+    private var lastTickTime: Int64 = 0
+    private var tps = 0
+    #endif
+
+    private var position: (Float, Float, Float) = (0, 1.6, 0)
+    private var rotation: CMQuaternion = .init()
+    private let isTrackOrientation: Bool
+    private let isTrackPosition: Bool
+
+    init(isTrackOrientation: Bool, isTrackPosition: Bool) {
+        print("World tracking params: isTrackOrientation: \(isTrackOrientation), isTrackPosition: \(isTrackPosition)")
+        self.isTrackOrientation = isTrackOrientation
+        self.isTrackPosition = isTrackPosition
+
+        dispatchQueue = DispatchQueue(label: "ARWorldTrackingSource", qos: .background)
+        configuration = ARWorldTrackingConfiguration()
+        configuration.planeDetection = .horizontal
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            configuration.frameSemantics.insert(.sceneDepth)
+        }
+
+        arSession = ARSession()
+        super.init()
+        arSession.delegate = self
+    }
+
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        handTracker.process(frame: frame)
+
+        if isTrackOrientation {
+            let r = frame.camera.eulerAngles
+            let cr = cos(r.x * 0.5), sr = sin(r.x * 0.5)
+            let cp = cos(r.y * 0.5), sp = sin(r.y * 0.5)
+            let cy = cos(r.z * 0.5), sy = sin(r.z * 0.5)
+            rotation = CMQuaternion(
+                x: Double(sr * cp * cy - cr * sp * sy),
+                y: Double(cr * sp * cy + sr * cp * sy),
+                z: Double(cr * cp * sy - sr * sp * cy),
+                w: Double(cr * cp * cy + sr * sp * sy)
+            )
+        }
+
+        if isTrackPosition {
+            let p = frame.camera.transform.columns.3
+            position = (p.x, p.y + 1.0, p.z)
+        }
+
+        #if DEBUG
+        tps += 1
+        if Int64.getCurrentMillis() - lastTickTime > 1000 {
+            lastTickTime = Int64.getCurrentMillis()
+            tps = 0
+        }
+        #endif
+    }
+
+    func start() {
+        dispatchQueue.async { [weak self] in
+            guard let self else { return }
+            self.arSession.run(self.configuration)
+        }
+    }
+
+    func stop() {
+        arSession.pause()
+    }
+
+    func getHandTrackingSnapshot() -> HandTrackingSnapshot {
+        handTracker.snapshot()
+    }
+
+    func getPosition() -> (Float, Float, Float) { position }
+    func getRotation() -> CMQuaternion { rotation }
+
+    func getQuaterionRotation() -> AlvrQuat {
+        let r = getRotation()
+        return AlvrQuat(x: Float(r.x), y: Float(r.y), z: Float(r.z), w: Float(r.w))
+    }
+}
+
 struct HandTrackingSnapshot {
     struct Hand {
         let chirality: String
         let joints: [String: SIMD2<Float>]
+        let joints3D: [String: SIMD3<Float>]
         let fingerCurl: [String: Float]
         let confidence: Float
+        let estimatedDepth: Float
+        let usedSceneDepth: Bool
     }
 
     let timestamp: TimeInterval
     let hands: [Hand]
 }
 
-/// Runs Apple's Vision hand-pose detector away from the ARSession callback.
-/// The result contains 21 landmark points per detected hand when available.
+/// Vision supplies 2D landmarks. When ARKit scene depth is available, each
+/// landmark is unprojected with the camera intrinsics. On non-LiDAR devices,
+/// a calibrated hand-width estimate provides approximate depth and finger
+/// curl supplies a conservative out-of-plane offset.
 final class HandTrackingManager {
+    static let shared = HandTrackingManager()
+
     private let queue = DispatchQueue(label: "NeoiPhoneVR.HandTracking", qos: .userInitiated)
     private let request: VNDetectHumanHandPoseRequest = {
         let request = VNDetectHumanHandPoseRequest()
@@ -143,8 +127,6 @@ final class HandTrackingManager {
 
     private let lock = NSLock()
     private var latestSnapshot = HandTrackingSnapshot(timestamp: 0, hands: [])
-
-    // Limit Vision work to 30 Hz; ARKit itself may deliver frames faster.
     private var lastSubmittedTimestamp: TimeInterval = 0
     private let minimumFrameInterval: TimeInterval = 1.0 / 30.0
 
@@ -157,9 +139,16 @@ final class HandTrackingManager {
         ("littleMCP", .littleMCP), ("littlePIP", .littlePIP), ("littleDIP", .littleDIP), ("littleTip", .littleTip)
     ]
 
-    func process(pixelBuffer: CVPixelBuffer, timestamp: TimeInterval) {
+    func process(frame: ARFrame) {
+        let timestamp = frame.timestamp
         guard timestamp - lastSubmittedTimestamp >= minimumFrameInterval else { return }
         lastSubmittedTimestamp = timestamp
+
+        let pixelBuffer = frame.capturedImage
+        let depthMap = frame.smoothedSceneDepth?.depthMap ?? frame.sceneDepth?.depthMap
+        let intrinsics = frame.camera.intrinsics
+        let imageWidth = Float(CVPixelBufferGetWidth(pixelBuffer))
+        let imageHeight = Float(CVPixelBufferGetHeight(pixelBuffer))
 
         queue.async { [weak self] in
             guard let self else { return }
@@ -167,13 +156,20 @@ final class HandTrackingManager {
             do {
                 try handler.perform([self.request])
                 let observations = self.request.results ?? []
-                let hands = observations.compactMap { self.makeHand(from: $0) }
-                let snapshot = HandTrackingSnapshot(timestamp: timestamp, hands: hands)
+                let hands = observations.compactMap {
+                    self.makeHand(
+                        from: $0,
+                        depthMap: depthMap,
+                        intrinsics: intrinsics,
+                        imageWidth: imageWidth,
+                        imageHeight: imageHeight
+                    )
+                }
                 self.lock.lock()
-                self.latestSnapshot = snapshot
+                self.latestSnapshot = HandTrackingSnapshot(timestamp: timestamp, hands: hands)
                 self.lock.unlock()
             } catch {
-                // Keep the last valid sample; transient camera frames can fail.
+                // Preserve the last valid sample if one camera frame fails.
             }
         }
     }
@@ -184,7 +180,13 @@ final class HandTrackingManager {
         return latestSnapshot
     }
 
-    private func makeHand(from observation: VNHumanHandPoseObservation) -> HandTrackingSnapshot.Hand? {
+    private func makeHand(
+        from observation: VNHumanHandPoseObservation,
+        depthMap: CVPixelBuffer?,
+        intrinsics: simd_float3x3,
+        imageWidth: Float,
+        imageHeight: Float
+    ) -> HandTrackingSnapshot.Hand? {
         var points: [String: SIMD2<Float>] = [:]
         var confidenceTotal: Float = 0
         var confidenceCount: Float = 0
@@ -197,7 +199,7 @@ final class HandTrackingManager {
             confidenceCount += 1
         }
 
-        guard points["wrist"] != nil, confidenceCount >= 8 else { return nil }
+        guard let wrist = points["wrist"], confidenceCount >= 8 else { return nil }
 
         let curls: [String: Float] = [
             "thumb": curl(points["thumbCMC"], points["thumbMP"], points["thumbIP"]),
@@ -214,21 +216,117 @@ final class HandTrackingManager {
         @unknown default: side = "unknown"
         }
 
+        let validX = points.values.map(\.x)
+        let handWidthPixels = max(1, (validX.max()! - validX.min()!) * imageWidth)
+        let fx = max(1, intrinsics.columns.0.x)
+        // Average adult palm/hand width is used only as a monocular fallback.
+        let fallbackDepth = min(0.85, max(0.18, fx * 0.085 / handWidthPixels))
+        let hasDepth = depthMap != nil
+
+        var points3D: [String: SIMD3<Float>] = [:]
+        var depthSum: Float = 0
+        var depthCount: Float = 0
+
+        if let depthMap {
+            CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+        }
+
+        for (name, point) in points {
+            let depth = sampleDepth(
+                depthMap,
+                point: point,
+                imageWidth: imageWidth,
+                imageHeight: imageHeight
+            ) ?? fallbackDepth
+
+            let u = point.x * imageWidth
+            let v = (1 - point.y) * imageHeight
+            let cx = intrinsics.columns.2.x
+            let cy = intrinsics.columns.2.y
+            let fy = max(1, intrinsics.columns.1.y)
+            var z = SIMD3<Float>(
+                (u - cx) * depth / fx,
+                -(v - cy) * depth / fy,
+                -depth
+            )
+
+            // Monocular fallback: model a small amount of finger flexion
+            // toward the palm so the rendered fingers are not a flat decal.
+            if !hasDepth {
+                let finger: String? = ["thumbTip", "indexTip", "middleTip", "ringTip", "littleTip"].first {
+                    name == $0
+                }
+                if let finger, let curlValue = curls[String(finger.dropLast(3))] {
+                    z.z += curlValue * 0.025
+                }
+            }
+            points3D[name] = z
+            depthSum += depth
+            depthCount += 1
+        }
+
+        // Expand Vision's 21 landmarks to ALVR's 26-joint hand convention.
+        // The additional palm/metacarpal/intermediate joints are interpolated.
+        if let index = points3D["indexMCP"],
+           let middle = points3D["middleMCP"],
+           let ring = points3D["ringMCP"],
+           let little = points3D["littleMCP"],
+           let wrist3D = points3D["wrist"] {
+            points3D["palm"] = (wrist3D + index + middle + ring + little) / 5
+            points3D["indexMetacarpal"] = simd_mix(wrist3D, index, SIMD3<Float>(repeating: 0.55))
+            points3D["middleMetacarpal"] = simd_mix(wrist3D, middle, SIMD3<Float>(repeating: 0.62))
+            points3D["ringMetacarpal"] = simd_mix(wrist3D, ring, SIMD3<Float>(repeating: 0.62))
+            points3D["littleMetacarpal"] = simd_mix(wrist3D, little, SIMD3<Float>(repeating: 0.55))
+        }
+
+        for finger in ["index", "middle", "ring", "little"] {
+            if let proximal = points3D["\(finger)PIP"],
+               let distal = points3D["\(finger)DIP"] {
+                points3D["\(finger)Intermediate"] = simd_mix(proximal, distal, SIMD3<Float>(repeating: 0.5))
+            }
+        }
+
         return HandTrackingSnapshot.Hand(
             chirality: side,
             joints: points,
+            joints3D: points3D,
             fingerCurl: curls,
-            confidence: confidenceTotal / confidenceCount
+            confidence: confidenceTotal / confidenceCount,
+            estimatedDepth: depthCount > 0 ? depthSum / depthCount : fallbackDepth,
+            usedSceneDepth: hasDepth
         )
     }
 
-    /// Returns 0 for an extended finger and 1 for a tightly curled finger.
+    private func sampleDepth(
+        _ depthMap: CVPixelBuffer?,
+        point: SIMD2<Float>,
+        imageWidth: Float,
+        imageHeight: Float
+    ) -> Float? {
+        guard let depthMap,
+              CVPixelBufferGetPixelFormatType(depthMap) == kCVPixelFormatType_DepthFloat32,
+              let baseAddress = CVPixelBufferGetBaseAddress(depthMap) else { return nil }
+
+        let width = CVPixelBufferGetWidth(depthMap)
+        let height = CVPixelBufferGetHeight(depthMap)
+        let x = min(width - 1, max(0, Int(point.x * Float(width))))
+        let y = min(height - 1, max(0, Int((1 - point.y) * Float(height))))
+        let row = baseAddress.advanced(by: y * CVPixelBufferGetBytesPerRow(depthMap))
+            .assumingMemoryBound(to: Float32.self)
+        let value = row[x]
+        return value.isFinite && value > 0.08 && value < 3.0 ? value : nil
+    }
+
+    /// 0 = extended, 1 = curled. Degenerate vectors are rejected safely.
     private func curl(_ a: SIMD2<Float>?, _ b: SIMD2<Float>?, _ c: SIMD2<Float>?) -> Float {
         guard let a, let b, let c else { return 0 }
-        let v1 = simd_normalize(a - b)
-        let v2 = simd_normalize(c - b)
-        let cosine = min(1, max(-1, simd_dot(v1, v2)))
-        let angle = acos(cosine)
-        return min(1, max(0, (Float.pi - angle) / Float.pi))
+        let first = a - b
+        let second = c - b
+        let l1 = simd_length(first)
+        let l2 = simd_length(second)
+        guard l1 > 0.0001, l2 > 0.0001 else { return 0 }
+        let cosine = min(1, max(-1, simd_dot(first / l1, second / l2)))
+        return min(1, max(0, (Float.pi - acos(cosine)) / Float.pi))
     }
 }
