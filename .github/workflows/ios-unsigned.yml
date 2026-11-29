@@ -1,0 +1,77 @@
+name: iOS unsigned IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-unsigned-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout with ALVR submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Select Xcode
+        run: |
+          xcodebuild -version
+          xcode-select -p
+
+      - name: Install Rust and iOS target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Install cbindgen
+        run: cargo install cbindgen --locked
+
+      - name: Build ALVR iOS core
+        run: |
+          chmod +x build_and_repack.sh repack_alvr_client.sh
+          ./build_and_repack.sh
+
+      - name: Build unsigned iOS app
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ALVRClient.xcodeproj \
+            -target ALVRClient \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$GITHUB_WORKSPACE/build/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$GITHUB_WORKSPACE/build/DerivedData/Build/Products/Release-iphoneos/ALVRClient.app"
+          test -d "$APP"
+          STAGING="$GITHUB_WORKSPACE/build/ipa-staging"
+          mkdir -p "$STAGING/Payload"
+          ditto "$APP" "$STAGING/Payload/ALVRClient.app"
+          cd "$STAGING"
+          ditto -c -k --sequesterRsrc --keepParent Payload \
+            "$GITHUB_WORKSPACE/NeoiPhoneVR-iPhone16e-unsigned.ipa"
+          test -s "$GITHUB_WORKSPACE/NeoiPhoneVR-iPhone16e-unsigned.ipa"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: NeoiPhoneVR-iPhone16e-unsigned-ipa
+          path: NeoiPhoneVR-iPhone16e-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
