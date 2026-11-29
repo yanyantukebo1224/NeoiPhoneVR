@@ -348,8 +348,12 @@ private final class PhysicalControllerManager {
         let trigger = slot == 0 ? pad.leftTrigger : pad.rightTrigger
         let shoulder = slot == 0 ? pad.leftShoulder : pad.rightShoulder
         let stickButton = slot == 0 ? pad.leftThumbstickButton : pad.rightThumbstickButton
-        sendValue("/user/hand/\(side)/input/thumbstick/x", stick.xAxis.value, binary: false)
-        sendValue("/user/hand/\(side)/input/thumbstick/y", stick.yAxis.value, binary: false)
+        let dpadX = slot == 0 ? pad.dpad.xAxis.value : 0
+        let dpadY = slot == 0 ? pad.dpad.yAxis.value : 0
+        let stickX = abs(stick.xAxis.value) > 0.08 ? stick.xAxis.value : dpadX
+        let stickY = abs(stick.yAxis.value) > 0.08 ? stick.yAxis.value : dpadY
+        sendValue("/user/hand/\(side)/input/thumbstick/x", stickX, binary: false)
+        sendValue("/user/hand/\(side)/input/thumbstick/y", stickY, binary: false)
         sendValue("/user/hand/\(side)/input/thumbstick/click", stickButton?.value ?? 0, binary: true)
         sendValue("/user/hand/\(side)/input/thumbstick/touch", (abs(stick.xAxis.value) + abs(stick.yAxis.value) > 0.08) ? 1 : 0, binary: true)
         sendValue("/user/hand/\(side)/input/trigger/value", trigger.value, binary: false)

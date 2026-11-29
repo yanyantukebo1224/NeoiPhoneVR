@@ -485,7 +485,7 @@ final class HandTrackingManager {
         // ALVR tracking and the headset pose share the ARKit world origin.
         let worldSkeleton = localSkeleton.map { point -> SIMD3<Float> in
             let world = cameraTransform * SIMD4<Float>(point.x, point.y, point.z, 1)
-            return SIMD3<Float>(world.x, world.y, world.z)
+            return SIMD3<Float>(world.x, world.y + 1.6, world.z)
         }
 
         // Expire stale filter keys to keep memory bounded during long sessions.
