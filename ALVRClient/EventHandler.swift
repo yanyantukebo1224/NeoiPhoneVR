@@ -22,7 +22,7 @@ class EventHandler: ObservableObject {
     
     var alvrInitialized = false
     var streamingActive = false
-    private var lastBatteryStateUpdateTime: Int64 = 0
+    private var lastBatteryStateUpdateTime: Int64 = 0\n    private var lastHandDebugUpdateTime: Int64 = 0
     private var worldTracker: WorldTracker? = nil
     private var alvrEvent: AlvrEvent = AlvrEvent()
     
@@ -141,6 +141,25 @@ class EventHandler: ObservableObject {
                     delegate?.updateFrame()
                     
                     if let worldTracker = worldTracker {
+                        // Vision hand-pose detection runs asynchronously from ARSession.
+                        // Emit a low-rate diagnostic so tracking can be verified without
+                        // flooding the console or adding work to the render loop.
+                        let now = Int64.getCurrentMillis()
+                        if now - lastHandDebugUpdateTime >= 1000 {
+                            lastHandDebugUpdateTime = now
+                            let hands = worldTracker.getHandTrackingSnapshot().hands
+                            if !hands.isEmpty {
+                                let summary = hands.map { hand in
+                                    let curls = hand.fingerCurl
+                                        .sorted { $0.key < $1.key }
+                                        .map { "\\($0.key)=\\(String(format: "%.2f", $0.value))" }
+                                        .joined(separator: ",")
+                                    return "\\(hand.chirality)(\\(hand.joints.count) joints, conf=\\(String(format: "%.2f", hand.confidence))): [\\(curls)]"
+                                }.joined(separator: " | ")
+                                print("Hand tracking: \\(summary)")
+                            }
+                        }
+
                         // YOLO?
                         // Send new tracking
                         let pose = AlvrPose(orientation: worldTracker.getQuaterionRotation(), position: worldTracker.getPosition())
