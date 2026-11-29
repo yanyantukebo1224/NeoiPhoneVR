@@ -344,16 +344,32 @@ private final class PhysicalControllerManager {
             if controller.playerIndex == .indexUnset {
                 controller.playerIndex = index == 0 ? .index1 : .index2
             }
+            // Polling only from the render event was fragile when the ALVR frame
+            // callback paused. GameController delivers changes immediately here.
+            controller.extendedGamepad?.valueChangedHandler = { [weak self] _, _ in
+                self?.pollConnectedInputs()
+            }
+            controller.microGamepad?.valueChangedHandler = { [weak self] _, _ in
+                self?.pollConnectedInputs()
+            }
+            print("GameController: vendor=\(controller.vendorName ?? "unknown"), category=\(controller.productCategory), player=\(controller.playerIndex.rawValue), extended=\(controller.extendedGamepad != nil), micro=\(controller.microGamepad != nil)")
         }
-        let active = Set(connected.map { ObjectIdentifier($0) })
         if connected.isEmpty {
             filteredJoyConPositions.removeAll()
             filteredJoyConRotations.removeAll()
+            sentProfiles.removeAll()
+            lastValues.removeAll()
         }
     }
 
     private func pathID(_ path: String) -> UInt64 {
         path.withCString { alvr_path_string_to_id($0) }
+    }
+
+    private func pollConnectedInputs() {
+        lock.lock()
+        defer { lock.unlock() }
+        sendGamepadInputs(GCController.controllers())
     }
 
     private func sendValue(_ path: String, _ value: Float, binary: Bool) {
@@ -417,16 +433,39 @@ private final class PhysicalControllerManager {
         }
     }
 
+    private func sendMicroInputs(_ pad: GCMicroGamepad, slot: Int) {
+        let side = slot == 0 ? "left" : "right"
+        let stick = normalizedStick(pad.dpad.xAxis.value, pad.dpad.yAxis.value)
+        sendValue("/user/hand/\(side)/input/thumbstick/x", stick.x, binary: false)
+        sendValue("/user/hand/\(side)/input/thumbstick/y", stick.y, binary: false)
+        sendValue("/user/hand/\(side)/input/thumbstick/touch", simd_length(stick) > 0.01 ? 1 : 0, binary: true)
+        let primary = slot == 0 ? pad.buttonX : pad.buttonA
+        let secondary = slot == 0 ? pad.buttonY : pad.buttonB
+        sendValue("/user/hand/\(side)/input/\(slot == 0 ? "x" : "a")/click", primary.value, binary: true)
+        sendValue("/user/hand/\(side)/input/\(slot == 0 ? "x" : "a")/touch", primary.isTouched ? 1 : 0, binary: true)
+        sendValue("/user/hand/\(side)/input/\(slot == 0 ? "y" : "b")/click", secondary.value, binary: true)
+        sendValue("/user/hand/\(side)/input/\(slot == 0 ? "y" : "b")/touch", secondary.isTouched ? 1 : 0, binary: true)
+        sendValue("/user/hand/\(side)/input/menu/click", pad.buttonMenu.value, binary: true)
+        if let options = pad.buttonOptions {
+            sendValue("/user/hand/\(side)/input/system/click", options.value, binary: true)
+        }
+    }
+
     private func joyConSide(_ controller: GCController) -> Int? {
-        let name = String(describing: controller.vendorName).lowercased()
+        // vendorName is only the manufacturer (usually "Nintendo"). The model
+        // and L/R suffix are exposed by productCategory on supported iOS versions.
+        let category = controller.productCategory.lowercased()
+            .replacingOccurrences(of: " ", with: "")
+        let vendor = (controller.vendorName ?? "").lowercased()
+        let name = category + " " + vendor
         guard name.contains("joy-con") || name.contains("joycon") else { return nil }
-        if name.contains("(l)") || name.contains("left") { return 0 }
-        if name.contains("(r)") || name.contains("right") { return 1 }
+        if name.contains("(l)") || name.contains("joy-conl") || name.contains("left") { return 0 }
+        if name.contains("(r)") || name.contains("joy-conr") || name.contains("right") { return 1 }
         return nil
     }
 
     private func sendGamepadInputs(_ controllers: [GCController]) {
-        let pads = controllers.filter { $0.extendedGamepad != nil }
+        let pads = controllers.filter { $0.extendedGamepad != nil || $0.microGamepad != nil }
         guard !pads.isEmpty else { return }
 
         let joyCons = pads.filter { joyConSide($0) != nil }
@@ -434,9 +473,12 @@ private final class PhysicalControllerManager {
             // Split Joy-Cons are independent physical devices. Never mirror one
             // half's inputs into both virtual hands.
             for controller in joyCons {
-                guard let pad = controller.extendedGamepad,
-                      let side = joyConSide(controller) else { continue }
-                sendHandInputs(pad, slot: side)
+                guard let side = joyConSide(controller) else { continue }
+                if let pad = controller.extendedGamepad {
+                    sendHandInputs(pad, slot: side)
+                } else if let pad = controller.microGamepad {
+                    sendMicroInputs(pad, slot: side)
+                }
             }
             return
         }
@@ -448,15 +490,25 @@ private final class PhysicalControllerManager {
             if b == GCControllerPlayerIndex.indexUnset.rawValue { return true }
             return a < b
         }
-        guard let first = ordered.first?.extendedGamepad else { return }
+        guard let firstController = ordered.first else { return }
+        guard let first = firstController.extendedGamepad else {
+            if let micro = firstController.microGamepad {
+                sendMicroInputs(micro, slot: 0)
+                sendMicroInputs(micro, slot: 1)
+            }
+            return
+        }
         if ordered.count == 1 {
             sendHandInputs(first, slot: 0)
             sendHandInputs(first, slot: 1)
         } else {
             for controller in ordered.prefix(2) {
-                guard let pad = controller.extendedGamepad else { continue }
                 let slot = controller.playerIndex == .index2 ? 1 : (controller.playerIndex == .index1 ? 0 : (controller === ordered.first ? 0 : 1))
-                sendHandInputs(pad, slot: slot)
+                if let pad = controller.extendedGamepad {
+                    sendHandInputs(pad, slot: slot)
+                } else if let micro = controller.microGamepad {
+                    sendMicroInputs(micro, slot: slot)
+                }
             }
         }
     }

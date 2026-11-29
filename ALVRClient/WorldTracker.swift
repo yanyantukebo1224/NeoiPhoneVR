@@ -5,7 +5,7 @@
 
 import ARKit
 import CoreMotion
-import Vision
+import MediaPipeTasksVision
 import CoreVideo
 import simd
 
@@ -249,84 +249,132 @@ private final class OneEuroVector3 {
     }
 }
 
+final /// MediaPipe-based two-hand tracker. The model is fetched once into the app cache,
+/// then video-mode inference keeps temporal palm/landmark tracking across frames.
 final class HandTrackingManager {
     static let shared = HandTrackingManager()
 
-    private let queue = DispatchQueue(label: "NeoiPhoneVR.HandTracking", qos: .userInteractive)
-    private let request: VNDetectHumanHandPoseRequest = {
-        let request = VNDetectHumanHandPoseRequest()
-        request.maximumHandCount = 2
-        request.preferBackgroundProcessing = false
-        return request
-    }()
-
+    private let queue = DispatchQueue(label: "NeoiPhoneVR.MediaPipeHands", qos: .userInteractive)
     private let lock = NSLock()
+    private let ciContext = CIContext(options: [.cacheIntermediates: false])
+    private var landmarker: HandLandmarker?
+    private var isLoadingModel = false
     private var latestSnapshot = HandTrackingSnapshot(timestamp: 0, hands: [])
     private var lastSubmittedTimestamp: TimeInterval = 0
     private let minimumFrameInterval: TimeInterval = 1.0 / 30.0
+    private var lastHandWrist: [String: SIMD2<Float>] = [:]
     private var filters: [String: OneEuroVector3] = [:]
     private var filters2D: [String: OneEuroVector2] = [:]
-    private var lastDetectedTimestamp: [String: TimeInterval] = [:]
+    private var lastSeen: [String: TimeInterval] = [:]
 
-    private let jointNames: [(String, VNHumanHandPoseObservation.JointName)] = [
-        ("wrist", .wrist),
-        ("thumbCMC", .thumbCMC), ("thumbMP", .thumbMP), ("thumbIP", .thumbIP), ("thumbTip", .thumbTip),
-        ("indexMCP", .indexMCP), ("indexPIP", .indexPIP), ("indexDIP", .indexDIP), ("indexTip", .indexTip),
-        ("middleMCP", .middleMCP), ("middlePIP", .middlePIP), ("middleDIP", .middleDIP), ("middleTip", .middleTip),
-        ("ringMCP", .ringMCP), ("ringPIP", .ringPIP), ("ringDIP", .ringDIP), ("ringTip", .ringTip),
-        ("littleMCP", .littleMCP), ("littlePIP", .littlePIP), ("littleDIP", .littleDIP), ("littleTip", .littleTip)
-    ]
+    private let modelURL = URL(string: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task")!
 
     func process(frame: ARFrame) {
         let timestamp = frame.timestamp
         guard timestamp - lastSubmittedTimestamp >= minimumFrameInterval else { return }
         lastSubmittedTimestamp = timestamp
-
-        let pixelBuffer = frame.capturedImage
-        let depthMap = frame.smoothedSceneDepth?.depthMap ?? frame.sceneDepth?.depthMap
-        let intrinsics = frame.camera.intrinsics
-        let cameraTransform = frame.camera.transform
-        let imageWidth = Float(CVPixelBufferGetWidth(pixelBuffer))
-        let imageHeight = Float(CVPixelBufferGetHeight(pixelBuffer))
-
         queue.async { [weak self] in
             guard let self else { return }
-            let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
+            guard let landmarker = self.landmarker else {
+                self.loadModelIfNeeded()
+                return
+            }
             do {
-                try handler.perform([self.request])
-                let observations = self.request.results ?? []
-                let hands = observations.compactMap {
-                    self.makeHand(
-                        from: $0,
-                        depthMap: depthMap,
-                        intrinsics: intrinsics,
-                        cameraTransform: cameraTransform,
-                        imageWidth: imageWidth,
-                        imageHeight: imageHeight,
-                        timestamp: timestamp
-                    )
-                }
-
+                let input = try self.makeBGRAImage(from: frame.capturedImage)
+                let image = try MPImage(pixelBuffer: input)
+                let timestampMs = Int((timestamp * 1000.0).rounded())
+                let result = try landmarker.detect(videoFrame: image, timestampInMilliseconds: timestampMs)
+                let hands = self.makeHands(
+                    result: result,
+                    intrinsics: frame.camera.intrinsics,
+                    cameraTransform: frame.camera.transform,
+                    imageWidth: Float(CVPixelBufferGetWidth(input)),
+                    imageHeight: Float(CVPixelBufferGetHeight(input)),
+                    timestamp: timestamp
+                )
                 self.lock.lock()
-                if hands.isEmpty {
-                    // Bridge brief detector dropouts without freezing a hand forever.
-                    if timestamp - self.latestSnapshot.timestamp > 0.12 {
-                        self.latestSnapshot = HandTrackingSnapshot(timestamp: timestamp, hands: [])
-                    }
-                } else {
-                    self.latestSnapshot = HandTrackingSnapshot(timestamp: timestamp, hands: hands)
-                }
+                self.latestSnapshot = HandTrackingSnapshot(timestamp: timestamp, hands: hands)
                 self.lock.unlock()
             } catch {
-                // Keep the previous filtered sample for a short detector hiccup.
+                print("MediaPipe hand frame failed: \(error.localizedDescription)")
             }
         }
+    }
+
+    private func loadModelIfNeeded() {
+        guard !isLoadingModel, landmarker == nil else { return }
+        isLoadingModel = true
+        let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("hand_landmarker.task")
+        let finish: (URL?) -> Void = { [weak self] fileURL in
+            guard let self else { return }
+            defer { self.isLoadingModel = false }
+            guard let fileURL else {
+                print("MediaPipe model download failed")
+                return
+            }
+            do {
+                let options = HandLandmarkerOptions()
+                options.baseOptions.modelAssetPath = fileURL.path
+                options.baseOptions.delegate = .CPU
+                options.runningMode = .video
+                options.numHands = 2
+                options.minHandDetectionConfidence = 0.55
+                options.minHandPresenceConfidence = 0.50
+                options.minTrackingConfidence = 0.50
+                self.landmarker = try HandLandmarker(options: options)
+                print("MediaPipe HandLandmarker ready (2 hands, video mode)")
+            } catch {
+                print("MediaPipe model init failed: \(error.localizedDescription)")
+            }
+        }
+
+        if FileManager.default.fileExists(atPath: cache.path) {
+            finish(cache)
+            return
+        }
+        URLSession.shared.downloadTask(with: modelURL) { temporaryURL, response, error in
+            guard error == nil, let temporaryURL,
+                  let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode) else {
+                finish(nil)
+                return
+            }
+            do {
+                try? FileManager.default.removeItem(at: cache)
+                try FileManager.default.moveItem(at: temporaryURL, to: cache)
+                finish(cache)
+            } catch {
+                print("MediaPipe model cache failed: \(error.localizedDescription)")
+                finish(nil)
+            }
+        }.resume()
+    }
+
+    private func makeBGRAImage(from source: CVPixelBuffer) throws -> CVPixelBuffer {
+        let width = CVPixelBufferGetWidth(source)
+        let height = CVPixelBufferGetHeight(source)
+        var output: CVPixelBuffer?
+        let attributes: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
+            attributes as CFDictionary, &output
+        )
+        guard status == kCVReturnSuccess, let output else {
+            throw NSError(domain: "NeoiPhoneVR.MediaPipe", code: Int(status))
+        }
+        let image = CIImage(cvPixelBuffer: source)
+        ciContext.render(image, to: output, bounds: image.extent, colorSpace: CGColorSpaceCreateDeviceRGB())
+        return output
     }
 
     func snapshot() -> HandTrackingSnapshot {
         lock.lock()
         defer { lock.unlock() }
-        if CACurrentMediaTime() - latestSnapshot.timestamp > 0.2 {
+        if CACurrentMediaTime() - latestSnapshot.timestamp > 0.18 {
             return HandTrackingSnapshot(timestamp: latestSnapshot.timestamp, hands: [])
         }
         return latestSnapshot
@@ -338,7 +386,8 @@ final class HandTrackingManager {
             self.filters.removeAll()
             self.filters2D.values.forEach { $0.reset() }
             self.filters2D.removeAll()
-            self.lastDetectedTimestamp.removeAll()
+            self.lastHandWrist.removeAll()
+            self.lastSeen.removeAll()
             self.lastSubmittedTimestamp = 0
             self.lock.lock()
             self.latestSnapshot = HandTrackingSnapshot(timestamp: 0, hands: [])
@@ -346,311 +395,168 @@ final class HandTrackingManager {
         }
     }
 
-    private func makeHand(
-        from observation: VNHumanHandPoseObservation,
-        depthMap: CVPixelBuffer?,
+    private func makeHands(
+        result: HandLandmarkerResult,
         intrinsics: simd_float3x3,
         cameraTransform: simd_float4x4,
         imageWidth: Float,
         imageHeight: Float,
         timestamp: TimeInterval
-    ) -> HandTrackingSnapshot.Hand? {
-        var points: [String: SIMD2<Float>] = [:]
-        var confidenceTotal: Float = 0
-        var confidenceCount: Float = 0
-
-        for (name, joint) in jointNames {
-            guard let point = try? observation.recognizedPoint(joint),
-                  point.confidence >= 0.22 else { continue }
-            points[name] = SIMD2(Float(point.location.x), Float(point.location.y))
-            confidenceTotal += point.confidence
-            confidenceCount += 1
-        }
-
-        // A Joy-Con grip occludes part of the palm. Keep the three palm anchors
-        // mandatory, but allow a few hidden finger joints to be reconstructed.
-        guard points["wrist"] != nil,
-              points["indexMCP"] != nil,
-              points["littleMCP"] != nil,
-              confidenceCount >= 12 else { return nil }
-
-        let side: String
-        switch observation.chirality {
-        case .left: side = "left"
-        case .right: side = "right"
-        @unknown default: side = "unknown"
-        }
-        completeMissingLandmarks(&points, side: side)
-
-        // Smooth screen-space landmarks as well as 3D positions; the renderer
-        // and the ALVR skeleton therefore share the same filtered motion.
-        for name in Array(points.keys) {
-            guard let point = points[name] else { continue }
-            let key = "\(side).\(name)"
-            let filter = filters2D[key] ?? OneEuroVector2()
-            filters2D[key] = filter
-            points[name] = filter.filter(point, timestamp: timestamp)
-        }
-
-        // Compute flexion from filtered landmarks, not raw detector output.
-        let curls: [String: Float] = [
-            "thumb": curl(points["thumbCMC"], points["thumbMP"], points["thumbIP"]),
-            "index": curl(points["indexMCP"], points["indexPIP"], points["indexDIP"]),
-            "middle": curl(points["middleMCP"], points["middlePIP"], points["middleDIP"]),
-            "ring": curl(points["ringMCP"], points["ringPIP"], points["ringDIP"]),
-            "little": curl(points["littleMCP"], points["littlePIP"], points["littleDIP"])
-        ]
-
-        // Use the index-to-little MCP span as a palm-width ruler. This is a
-        // monocular anthropometric prior, not a measured metric depth.
-        let palmWidthPixels: Float
-        if let index = points["indexMCP"], let little = points["littleMCP"] {
-            let normalizedPalmSpan = simd_distance(index, little)
-            // Reject tiny/implausibly wide detections instead of turning them
-            // into unstable depth estimates and large 3D skeleton jumps.
-            guard normalizedPalmSpan >= 0.025, normalizedPalmSpan <= 0.42 else { return nil }
-            palmWidthPixels = max(8, normalizedPalmSpan * imageWidth)
-        } else {
-            return nil
-        }
-
+    ) -> [HandTrackingSnapshot.Hand] {
         let fx = max(1, intrinsics.columns.0.x)
         let fy = max(1, intrinsics.columns.1.y)
-        let fallbackDepth = min(0.95, max(0.20, fx * 0.075 / palmWidthPixels))
-        let hasSceneDepth = depthMap != nil
+        let cx = intrinsics.columns.2.x
+        let cy = intrinsics.columns.2.y
+        let cameraRotation = simd_normalize(simd_quatf(cameraTransform))
+        var output: [HandTrackingSnapshot.Hand] = []
+        var seenSides = Set<String>()
 
-        var points3D: [String: SIMD3<Float>] = [:]
-        var depthSum: Float = 0
-        var depthCount: Float = 0
+        for handIndex in result.landmarks.indices {
+            let landmarks = result.landmarks[handIndex]
+            guard landmarks.count == 21 else { continue }
+            let label = result.handedness.indices.contains(handIndex)
+                ? result.handedness[handIndex].first?.categoryName.lowercased() ?? ""
+                : ""
+            let side = label.contains("left") ? "left" : (label.contains("right") ? "right" : "")
+            guard !side.isEmpty, !seenSides.contains(side) else { continue }
+            seenSides.insert(side)
 
-        if let depthMap {
-            CVPixelBufferLockBaseAddress(depthMap, .readOnly)
-            defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
-        }
+            let wrist = landmarks[0]
+            let indexBase = landmarks[5]
+            let littleBase = landmarks[17]
+            let palmSpan = hypot(littleBase.x - indexBase.x, littleBase.y - indexBase.y)
+            guard palmSpan >= 0.025, palmSpan <= 0.50 else { continue }
 
-        for (name, point) in points {
-            let measuredDepth = sampleDepth(
-                depthMap,
-                point: point,
-                imageWidth: imageWidth,
-                imageHeight: imageHeight
-            )
+            // MediaPipe z is wrist-relative and approximately image-normalized.
+            // Estimate global depth from a conservative 8 cm palm-width prior;
+            // then preserve the model's own per-joint depth rather than inventing
+            // curl-dependent offsets.
+            let palmWidthMeters: Float = 0.080
+            let depth = min(1.8, max(0.18, fx * palmWidthMeters / (palmSpan * imageWidth)))
+            let zScale = palmWidthMeters / palmSpan
+            var cameraPoints: [SIMD3<Float>] = []
+            var normalizedPoints: [SIMD2<Float>] = []
 
-            // Scene Depth is optional. The 16e uses this anatomical prior:
-            // MCPs stay near the palm plane; flexed phalanges progressively
-            // move along the camera-depth axis. This gives a coherent 3D
-            // articulated hand, while acknowledging monocular ambiguity.
-            let priorOffset = monocularDepthOffset(joint: name, curls: curls)
-            let depth = max(0.12, (measuredDepth ?? fallbackDepth) + (measuredDepth == nil ? priorOffset : 0))
-            let u = point.x * imageWidth
-            let v = (1 - point.y) * imageHeight
-            let cameraPoint = SIMD3<Float>(
-                (u - intrinsics.columns.2.x) * depth / fx,
-                -(v - intrinsics.columns.2.y) * depth / fy,
-                -depth
-            )
+            for landmark in landmarks {
+                let point2D = SIMD2<Float>(landmark.x, 1 - landmark.y)
+                normalizedPoints.append(point2D)
+                let u = landmark.x * imageWidth
+                let v = landmark.y * imageHeight
+                let relativeZ = (landmark.z - wrist.z) * zScale
+                let cameraZ = -depth - relativeZ
+                let point = SIMD3<Float>(
+                    (u - cx) * depth / fx,
+                    -(v - cy) * depth / fy,
+                    cameraZ
+                )
+                cameraPoints.append(point)
+            }
 
-            let filterKey = "\(side).\(name)"
-            let filter = filters[filterKey] ?? OneEuroVector3()
-            filters[filterKey] = filter
-            let smoothPoint = filter.filter(cameraPoint, timestamp: timestamp)
-            points3D[name] = smoothPoint
-            depthSum += depth
-            depthCount += 1
-        }
-
-        guard
-            let wrist = points3D["wrist"],
-            let thumbCMC = points3D["thumbCMC"],
-            let thumbMP = points3D["thumbMP"],
-            let thumbIP = points3D["thumbIP"],
-            let thumbTip = points3D["thumbTip"],
-            let indexMCP = points3D["indexMCP"], let indexPIP = points3D["indexPIP"],
-            let indexDIP = points3D["indexDIP"], let indexTip = points3D["indexTip"],
-            let middleMCP = points3D["middleMCP"], let middlePIP = points3D["middlePIP"],
-            let middleDIP = points3D["middleDIP"], let middleTip = points3D["middleTip"],
-            let ringMCP = points3D["ringMCP"], let ringPIP = points3D["ringPIP"],
-            let ringDIP = points3D["ringDIP"], let ringTip = points3D["ringTip"],
-            let littleMCP = points3D["littleMCP"], let littlePIP = points3D["littlePIP"],
-            let littleDIP = points3D["littleDIP"], let littleTip = points3D["littleTip"]
-        else { return nil }
-
-        let palm = (wrist + indexMCP + middleMCP + ringMCP + littleMCP) / 5
-        // Camera-derived controller frame: no Joy-Con IMU/attitude is used.
-        // Local +X spans index-to-little finger, +Y points toward the fingers,
-        // and +Z is the palm normal. This frame is stable under finger flexion.
-        let acrossRaw = littleMCP - indexMCP
-        let forwardRaw = middleMCP - wrist
-        let across = simd_length(acrossRaw) > 0.0001
-            ? simd_normalize(acrossRaw) : SIMD3<Float>(1, 0, 0)
-        let forwardProjected = forwardRaw - across * simd_dot(forwardRaw, across)
-        let forward = simd_length(forwardProjected) > 0.0001
-            ? simd_normalize(forwardProjected) : SIMD3<Float>(0, 1, 0)
-        let palmNormal = simd_normalize(simd_cross(across, forward))
-        let controllerBasis = simd_float3x3(columns: (across, palmNormal, -forward))
-        let controllerOrientation = simd_normalize(simd_quatf(controllerBasis))
-        let indexMetacarpal = wrist + (indexMCP - wrist) * 0.55
-        let middleMetacarpal = wrist + (middleMCP - wrist) * 0.62
-        let ringMetacarpal = wrist + (ringMCP - wrist) * 0.62
-        let littleMetacarpal = wrist + (littleMCP - wrist) * 0.55
-
-        // ALVR's 26 global joints are: palm, wrist, thumb[4], index[5],
-        // middle[5], ring[5], little[5]. Do not insert a thumb metacarpal.
-        let localSkeleton: [SIMD3<Float>] = [
-            palm, wrist,
-            thumbCMC, thumbMP, thumbIP, thumbTip,
-            indexMetacarpal, indexMCP, indexPIP, indexDIP, indexTip,
-            middleMetacarpal, middleMCP, middlePIP, middleDIP, middleTip,
-            ringMetacarpal, ringMCP, ringPIP, ringDIP, ringTip,
-            littleMetacarpal, littleMCP, littlePIP, littleDIP, littleTip
-        ]
-
-        // ALVR tracking and the headset pose share the ARKit world origin.
-        let worldSkeleton = localSkeleton.map { point -> SIMD3<Float> in
-            let world = cameraTransform * SIMD4<Float>(point.x, point.y, point.z, 1)
-            return SIMD3<Float>(world.x, world.y + 1.6, world.z)
-        }
-
-        // Expire stale filter keys to keep memory bounded during long sessions.
-        lastDetectedTimestamp[side] = timestamp
-        for key in Array(filters.keys) where timestamp - (lastDetectedTimestamp[String(key.split(separator: ".").first ?? "")] ?? timestamp) > 1.0 {
-            filters[key]?.reset()
-            filters.removeValue(forKey: key)
-            filters2D[key]?.reset()
-            filters2D.removeValue(forKey: key)
-        }
-
-        return HandTrackingSnapshot.Hand(
-            chirality: side,
-            joints: points,
-            joints3D: points3D,
-            alvrSkeleton: worldSkeleton,
-            fingerCurl: curls,
-            confidence: confidenceTotal / confidenceCount,
-            estimatedDepth: depthCount > 0 ? depthSum / depthCount : fallbackDepth,
-            usedSceneDepth: hasSceneDepth,
-            controllerPosition: palm + forward * 0.035,
-            controllerOrientation: controllerOrientation
-        )
-    }
-
-    private func monocularDepthOffset(joint: String, curls: [String: Float]) -> Float {
-        let mapping: [(String, String, Float)] = [
-            ("thumbMP", "thumb", 0.008), ("thumbIP", "thumb", 0.018), ("thumbTip", "thumb", 0.030),
-            ("indexPIP", "index", 0.008), ("indexDIP", "index", 0.018), ("indexTip", "index", 0.030),
-            ("middlePIP", "middle", 0.008), ("middleDIP", "middle", 0.018), ("middleTip", "middle", 0.030),
-            ("ringPIP", "ring", 0.008), ("ringDIP", "ring", 0.018), ("ringTip", "ring", 0.030),
-            ("littlePIP", "little", 0.008), ("littleDIP", "little", 0.018), ("littleTip", "little", 0.030)
-        ]
-        guard let item = mapping.first(where: { $0.0 == joint }) else { return 0 }
-        return -(curls[item.1] ?? 0) * item.2
-    }
-
-    private func sampleDepth(
-        _ depthMap: CVPixelBuffer?,
-        point: SIMD2<Float>,
-        imageWidth: Float,
-        imageHeight: Float
-    ) -> Float? {
-        guard let depthMap,
-              CVPixelBufferGetPixelFormatType(depthMap) == kCVPixelFormatType_DepthFloat32,
-              let baseAddress = CVPixelBufferGetBaseAddress(depthMap) else { return nil }
-
-        let width = CVPixelBufferGetWidth(depthMap)
-        let height = CVPixelBufferGetHeight(depthMap)
-        let x = min(width - 1, max(0, Int(point.x * Float(width))))
-        let y = min(height - 1, max(0, Int((1 - point.y) * Float(height))))
-        let bytesPerRow = CVPixelBufferGetBytesPerRow(depthMap)
-        var samples: [Float] = []
-        for dy in -1...1 {
-            let sampleY = min(height - 1, max(0, y + dy))
-            let row = baseAddress.advanced(by: sampleY * bytesPerRow)
-                .assumingMemoryBound(to: Float32.self)
-            for dx in -1...1 {
-                let sampleX = min(width - 1, max(0, x + dx))
-                let value = row[sampleX]
-                if value.isFinite && value > 0.08 && value < 3.0 {
-                    samples.append(value)
+            // Stable left/right temporal association. MediaPipe handedness is the
+            // primary label; if its confidence flips, use each side's wrist track.
+            let wrist2D = normalizedPoints[0]
+            if let previous = lastHandWrist[side], simd_distance(previous, wrist2D) > 0.30 {
+                // A sudden jump is a relocalization; reset that side's filters.
+                for key in Array(filters.keys) where key.hasPrefix(side + ".") {
+                    filters[key]?.reset()
+                }
+                for key in Array(filters2D.keys) where key.hasPrefix(side + ".") {
+                    filters2D[key]?.reset()
                 }
             }
-        }
-        guard samples.count >= 3 else { return nil }
-        samples.sort()
-        return samples[samples.count / 2]
-    }
+            lastHandWrist[side] = wrist2D
+            lastSeen[side] = timestamp
 
-    private func completeMissingLandmarks(_ points: inout [String: SIMD2<Float>], side: String) {
-        guard let wrist = points["wrist"],
-              let index = points["indexMCP"],
-              let little = points["littleMCP"] else { return }
-
-        let span = little - index
-        if points["middleMCP"] == nil { points["middleMCP"] = index + span * 0.58 }
-        if points["ringMCP"] == nil { points["ringMCP"] = index + span * 0.82 }
-
-        func completeFinger(_ prefix: String, base: SIMD2<Float>, fallbackDirection: SIMD2<Float>) {
-            let pipName = "\(prefix)PIP"
-            let dipName = "\(prefix)DIP"
-            let tipName = "\(prefix)Tip"
-
-            let direction: SIMD2<Float>
-            if let tip = points[tipName], simd_distance(base, tip) > 0.015 {
-                direction = tip - base
-            } else if let dip = points[dipName], simd_distance(base, dip) > 0.01 {
-                direction = dip - base
-            } else if let pip = points[pipName], simd_distance(base, pip) > 0.01 {
-                direction = pip - base
-            } else {
-                direction = fallbackDirection
+            for index in cameraPoints.indices {
+                let key = "\(side).\(index)"
+                let filter = filters[key] ?? OneEuroVector3()
+                filters[key] = filter
+                cameraPoints[index] = filter.filter(cameraPoints[index], timestamp: timestamp)
+            }
+            for index in normalizedPoints.indices {
+                let key = "\(side).2d.\(index)"
+                let filter = filters2D[key] ?? OneEuroVector2()
+                filters2D[key] = filter
+                normalizedPoints[index] = filter.filter(normalizedPoints[index], timestamp: timestamp)
             }
 
-            let safeDirection = simd_length(direction) > 0.0001
-                ? simd_normalize(direction)
-                : SIMD2<Float>(0, 1)
+            let wrist3D = cameraPoints[0]
+            let palm = (wrist3D + cameraPoints[5] + cameraPoints[9] + cameraPoints[13] + cameraPoints[17]) / 5
+            let forwardRaw = cameraPoints[9] - wrist3D
+            let acrossRaw = side == "right" ? cameraPoints[17] - cameraPoints[5] : cameraPoints[5] - cameraPoints[17]
+            guard simd_length(forwardRaw) > 0.0001, simd_length(acrossRaw) > 0.0001 else { continue }
+            let forward = simd_normalize(forwardRaw)
+            let across = simd_normalize(acrossRaw)
+            var palmNormal = simd_cross(-forward, across)
+            guard simd_length(palmNormal) > 0.0001 else { continue }
+            palmNormal = simd_normalize(palmNormal)
+            let localUp = simd_normalize(simd_cross(palmNormal, -forward))
+            let localForward = -forward
+            let localRight = simd_normalize(simd_cross(localUp, localForward))
+            let localBasis = simd_float3x3(columns: (localRight, localUp, localForward))
+            let localRotation = simd_normalize(simd_quatf(localBasis))
+            let worldRotation = simd_normalize(cameraRotation * localRotation)
 
-            if points[tipName] == nil {
-                let anchor = points[dipName] ?? points[pipName] ?? base
-                points[tipName] = anchor + safeDirection * 0.035
+            func world(_ point: SIMD3<Float>) -> SIMD3<Float> {
+                let transformed = cameraTransform * SIMD4<Float>(point.x, point.y, point.z, 1)
+                return SIMD3<Float>(transformed.x, transformed.y + 1.6, transformed.z)
             }
-            guard let tip = points[tipName] else { return }
-            if points[pipName] == nil { points[pipName] = base + (tip - base) * 0.42 }
-            if points[dipName] == nil { points[dipName] = base + (tip - base) * 0.72 }
+            let worldPoints = cameraPoints.map(world)
+            let worldPalm = world(palm)
+
+            // ALVR's 26-joint order: palm, wrist, thumb(4), then four fingers(5).
+            let skeleton: [SIMD3<Float>] = [
+                worldPalm, worldPoints[0],
+                worldPoints[1], worldPoints[2], worldPoints[3], worldPoints[4],
+                worldPoints[0] + (worldPoints[5] - worldPoints[0]) * 0.55,
+                worldPoints[5], worldPoints[6], worldPoints[7], worldPoints[8],
+                worldPoints[0] + (worldPoints[9] - worldPoints[0]) * 0.62,
+                worldPoints[9], worldPoints[10], worldPoints[11], worldPoints[12],
+                worldPoints[0] + (worldPoints[13] - worldPoints[0]) * 0.62,
+                worldPoints[13], worldPoints[14], worldPoints[15], worldPoints[16],
+                worldPoints[0] + (worldPoints[17] - worldPoints[0]) * 0.55,
+                worldPoints[17], worldPoints[18], worldPoints[19], worldPoints[20]
+            ]
+
+            let curls: [String: Float] = [
+                "thumb": fingerCurl(cameraPoints[1], cameraPoints[2], cameraPoints[3], cameraPoints[4]),
+                "index": fingerCurl(cameraPoints[5], cameraPoints[6], cameraPoints[7], cameraPoints[8]),
+                "middle": fingerCurl(cameraPoints[9], cameraPoints[10], cameraPoints[11], cameraPoints[12]),
+                "ring": fingerCurl(cameraPoints[13], cameraPoints[14], cameraPoints[15], cameraPoints[16]),
+                "little": fingerCurl(cameraPoints[17], cameraPoints[18], cameraPoints[19], cameraPoints[20])
+            ]
+            let confidence = result.handedness.indices.contains(handIndex)
+                ? result.handedness[handIndex].first?.score ?? 0.8 : 0.8
+
+            output.append(HandTrackingSnapshot.Hand(
+                chirality: side,
+                joints: Dictionary(uniqueKeysWithValues: normalizedPoints.enumerated().map { ("\($0.offset)", $0.element) }),
+                joints3D: Dictionary(uniqueKeysWithValues: cameraPoints.enumerated().map { ("\($0.offset)", $0.element) }),
+                alvrSkeleton: skeleton,
+                fingerCurl: curls,
+                confidence: confidence,
+                estimatedDepth: depth,
+                usedSceneDepth: false,
+                controllerPosition: world(palm + forward * 0.035),
+                controllerOrientation: worldRotation
+            ))
         }
 
-        let middleBase = points["middleMCP"] ?? index + span * 0.58
-        let ringBase = points["ringMCP"] ?? index + span * 0.82
-        func outward(_ base: SIMD2<Float>) -> SIMD2<Float> {
-            let direction = base - wrist
-            return simd_length(direction) > 0.0001
-                ? simd_normalize(direction) : SIMD2<Float>(0, 1)
+        for side in ["left", "right"] {
+            if let last = lastSeen[side], timestamp - last > 0.5 {
+                lastHandWrist.removeValue(forKey: side)
+                lastSeen.removeValue(forKey: side)
+                for key in Array(filters.keys) where key.hasPrefix(side + ".") { filters.removeValue(forKey: key) }
+                for key in Array(filters2D.keys) where key.hasPrefix(side + ".") { filters2D.removeValue(forKey: key) }
+            }
         }
-        completeFinger("index", base: index, fallbackDirection: outward(index))
-        completeFinger("middle", base: middleBase, fallbackDirection: outward(middleBase))
-        completeFinger("ring", base: ringBase, fallbackDirection: outward(ringBase))
-        completeFinger("little", base: little, fallbackDirection: outward(little))
-
-        let thumbCMC = points["thumbCMC"] ?? wrist + (index - wrist) * 0.28
-        points["thumbCMC"] = thumbCMC
-        // The thumb lies on the radial side of the palm; derive its fallback
-        // from the observed wrist/index/little geometry, not screen X.
-        let thumbFallbackRaw = (index - wrist) - span * 0.55
-        let thumbFallback = simd_length(thumbFallbackRaw) > 0.0001
-            ? simd_normalize(thumbFallbackRaw) * 0.07 : outward(index) * 0.07
-        let thumbTip = points["thumbTip"] ?? points["thumbIP"] ?? thumbCMC + thumbFallback
-        points["thumbTip"] = thumbTip
-        if points["thumbMP"] == nil { points["thumbMP"] = thumbCMC + (thumbTip - thumbCMC) * 0.38 }
-        if points["thumbIP"] == nil { points["thumbIP"] = thumbCMC + (thumbTip - thumbCMC) * 0.72 }
+        return output
     }
 
-    /// 0 = extended, 1 = curled.
-    private func curl(_ a: SIMD2<Float>?, _ b: SIMD2<Float>?, _ c: SIMD2<Float>?) -> Float {
-        guard let a, let b, let c else { return 0 }
-        let first = a - b
-        let second = c - b
-        let l1 = simd_length(first)
-        let l2 = simd_length(second)
-        guard l1 > 0.0001, l2 > 0.0001 else { return 0 }
-        let cosine = min(1, max(-1, simd_dot(first / l1, second / l2)))
-        return min(1, max(0, (Float.pi - acos(cosine)) / Float.pi))
+    private func fingerCurl(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>, _ tip: SIMD3<Float>) -> Float {
+        let straightDistance = simd_distance(a, tip)
+        let chainLength = simd_distance(a, b) + simd_distance(b, c) + simd_distance(c, tip)
+        guard chainLength > 0.0001 else { return 0 }
+        return min(1, max(0, 1 - straightDistance / chainLength))
     }
 }
