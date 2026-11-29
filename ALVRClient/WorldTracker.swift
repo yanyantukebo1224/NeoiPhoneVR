@@ -217,7 +217,7 @@ final class HandTrackingManager {
         }
 
         let validX = points.values.map(\.x)
-        let handWidthPixels = max(1, (validX.max()! - validX.min()!) * imageWidth)
+        let handWidthPixels = max(1.0, (validX.max()! - validX.min()!) * imageWidth)
         let fx = max(1, intrinsics.columns.0.x)
         // Average adult palm/hand width is used only as a monocular fallback.
         let fallbackDepth = min(0.85, max(0.18, fx * 0.085 / handWidthPixels))
@@ -274,16 +274,16 @@ final class HandTrackingManager {
            let little = points3D["littleMCP"],
            let wrist3D = points3D["wrist"] {
             points3D["palm"] = (wrist3D + index + middle + ring + little) / 5
-            points3D["indexMetacarpal"] = simd_mix(wrist3D, index, SIMD3<Float>(repeating: 0.55))
-            points3D["middleMetacarpal"] = simd_mix(wrist3D, middle, SIMD3<Float>(repeating: 0.62))
-            points3D["ringMetacarpal"] = simd_mix(wrist3D, ring, SIMD3<Float>(repeating: 0.62))
-            points3D["littleMetacarpal"] = simd_mix(wrist3D, little, SIMD3<Float>(repeating: 0.55))
+            points3D["indexMetacarpal"] = wrist3D + (index - wrist3D) * 0.55
+            points3D["middleMetacarpal"] = wrist3D + (middle - wrist3D) * 0.62
+            points3D["ringMetacarpal"] = wrist3D + (ring - wrist3D) * 0.62
+            points3D["littleMetacarpal"] = wrist3D + (little - wrist3D) * 0.55
         }
 
         for finger in ["index", "middle", "ring", "little"] {
             if let proximal = points3D["\(finger)PIP"],
                let distal = points3D["\(finger)DIP"] {
-                points3D["\(finger)Intermediate"] = simd_mix(proximal, distal, SIMD3<Float>(repeating: 0.5))
+                points3D["\(finger)Intermediate"] = proximal + (distal - proximal) * 0.5
             }
         }
 
