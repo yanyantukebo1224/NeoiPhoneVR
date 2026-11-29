@@ -101,6 +101,8 @@ struct HandTrackingSnapshot {
         let chirality: String
         let joints: [String: SIMD2<Float>]
         let joints3D: [String: SIMD3<Float>]
+        /// ALVR-compatible 26-joint order: palm, thumb, index, middle, ring, little.
+        let alvrSkeleton: [SIMD3<Float>]
         let fingerCurl: [String: Float]
         let confidence: Float
         let estimatedDepth: Float
@@ -266,31 +268,52 @@ final class HandTrackingManager {
             depthCount += 1
         }
 
-        // Expand Vision's 21 landmarks to ALVR's 26-joint hand convention.
-        // The additional palm/metacarpal/intermediate joints are interpolated.
-        if let index = points3D["indexMCP"],
-           let middle = points3D["middleMCP"],
-           let ring = points3D["ringMCP"],
-           let little = points3D["littleMCP"],
-           let wrist3D = points3D["wrist"] {
-            points3D["palm"] = (wrist3D + index + middle + ring + little) / 5
-            points3D["indexMetacarpal"] = wrist3D + (index - wrist3D) * 0.55
-            points3D["middleMetacarpal"] = wrist3D + (middle - wrist3D) * 0.62
-            points3D["ringMetacarpal"] = wrist3D + (ring - wrist3D) * 0.62
-            points3D["littleMetacarpal"] = wrist3D + (little - wrist3D) * 0.55
-        }
+        // Build the exact 26-joint layout expected by ALVR:
+        // palm (1), thumb (5), then four fingers with 5 joints each.
+        guard
+            let wrist3D = points3D["wrist"],
+            let thumbCMC = points3D["thumbCMC"],
+            let thumbMP = points3D["thumbMP"],
+            let thumbIP = points3D["thumbIP"],
+            let thumbTip = points3D["thumbTip"],
+            let indexMCP = points3D["indexMCP"], let indexPIP = points3D["indexPIP"],
+            let indexDIP = points3D["indexDIP"], let indexTip = points3D["indexTip"],
+            let middleMCP = points3D["middleMCP"], let middlePIP = points3D["middlePIP"],
+            let middleDIP = points3D["middleDIP"], let middleTip = points3D["middleTip"],
+            let ringMCP = points3D["ringMCP"], let ringPIP = points3D["ringPIP"],
+            let ringDIP = points3D["ringDIP"], let ringTip = points3D["ringTip"],
+            let littleMCP = points3D["littleMCP"], let littlePIP = points3D["littlePIP"],
+            let littleDIP = points3D["littleDIP"], let littleTip = points3D["littleTip"]
+        else { return nil }
 
-        for finger in ["index", "middle", "ring", "little"] {
-            if let proximal = points3D["\(finger)PIP"],
-               let distal = points3D["\(finger)DIP"] {
-                points3D["\(finger)Intermediate"] = proximal + (distal - proximal) * 0.5
-            }
-        }
+        let palm = (wrist3D + indexMCP + middleMCP + ringMCP + littleMCP) / 5
+        let thumbMetacarpal = wrist3D + (thumbCMC - wrist3D) * 0.55
+        let indexMetacarpal = wrist3D + (indexMCP - wrist3D) * 0.55
+        let middleMetacarpal = wrist3D + (middleMCP - wrist3D) * 0.62
+        let ringMetacarpal = wrist3D + (ringMCP - wrist3D) * 0.62
+        let littleMetacarpal = wrist3D + (littleMCP - wrist3D) * 0.55
+
+        points3D["palm"] = palm
+        points3D["thumbMetacarpal"] = thumbMetacarpal
+        points3D["indexMetacarpal"] = indexMetacarpal
+        points3D["middleMetacarpal"] = middleMetacarpal
+        points3D["ringMetacarpal"] = ringMetacarpal
+        points3D["littleMetacarpal"] = littleMetacarpal
+
+        let alvrSkeleton: [SIMD3<Float>] = [
+            palm,
+            thumbMetacarpal, thumbCMC, thumbMP, thumbIP, thumbTip,
+            indexMetacarpal, indexMCP, indexPIP, indexDIP, indexTip,
+            middleMetacarpal, middleMCP, middlePIP, middleDIP, middleTip,
+            ringMetacarpal, ringMCP, ringPIP, ringDIP, ringTip,
+            littleMetacarpal, littleMCP, littlePIP, littleDIP, littleTip
+        ]
 
         return HandTrackingSnapshot.Hand(
             chirality: side,
             joints: points,
             joints3D: points3D,
+            alvrSkeleton: alvrSkeleton,
             fingerCurl: curls,
             confidence: confidenceTotal / confidenceCount,
             estimatedDepth: depthCount > 0 ? depthSum / depthCount : fallbackDepth,
