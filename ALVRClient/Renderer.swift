@@ -35,7 +35,7 @@ final class Renderer {
     var deviceAnchorsDictionary = [UInt64: simd_float4x4]()
     var metalTextureCache: CVMetalTextureCache!
     var videoFramePipelineState: MTLRenderPipelineState!
-    private var handRenderPipelineState: MTLRenderPipelineState?
+
     var lastIpd: Float = -1
     
     var frameQueueLock = NSObject()
@@ -67,7 +67,7 @@ final class Renderer {
         if CVMetalTextureCacheCreate(nil, nil, metalDevice, nil, &metalTextureCache) != 0 {
             fatalError("CVMetalTextureCacheCreate")
         }
-        handRenderPipelineState = try? Renderer.buildHandRenderPipelineWithDevice(device: metalDevice)
+
         videoFramePipelineState = try? Renderer.buildRenderPipelineWithDevice(device: metalDevice)
     }
     
@@ -89,7 +89,7 @@ final class Renderer {
                 alvr_report_compositor_start(frame.timestamp)
             }
             renderStreamingFrame(renderPassDescriptor: renderPassDescriptor, commandBuffer: commandBuffer, drawable: drawable, queuedFrame: frame)
-            renderHandMeshes(renderPassDescriptor: renderPassDescriptor, commandBuffer: commandBuffer)
+
         } else {
             renderPassDescriptor.colorAttachments[0].loadAction = .clear
             renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)

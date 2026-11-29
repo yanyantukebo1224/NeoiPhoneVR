@@ -9,6 +9,7 @@ import UIKit
 import simd
 import GameController
 import CoreMotion
+import AVFAudio
 
 class EventHandler: ObservableObject {
     enum ConnectionState {
@@ -53,8 +54,10 @@ class EventHandler: ObservableObject {
         let oneViewWidth = (width / 2)
         let height = UInt32(size.height)
         var capabilities = AlvrClientCapabilities()
-        capabilities.default_view_width = oneViewWidth
-        capabilities.default_view_height = height
+        // Request 1.5x per-eye supersampling to retain more detail in the encoded stream.
+        let supersampling: Float = 1.5
+        capabilities.default_view_width = UInt32((Float(oneViewWidth) * supersampling).rounded())
+        capabilities.default_view_height = UInt32((Float(height) * supersampling).rounded())
         capabilities.refresh_rates = UnsafePointer(refreshRates)
         capabilities.refresh_rates_count = Int32(refreshRates.count)
         capabilities.external_decoder = true
@@ -69,8 +72,21 @@ class EventHandler: ObservableObject {
     
     /// Allow connection and request frames
     func start() {
+        activateAudioOutput()
         alvr_resume()
         alvr_request_idr()
+    }
+
+    /// Make the iPhone's speaker/headphone route available to the ALVR audio renderer.
+    private func activateAudioOutput() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+            try session.setActive(true)
+            print("Audio output session active: \(session.currentRoute.outputs.map { $0.portType.rawValue })")
+        } catch {
+            print("Failed to activate audio output: \(error)")
+        }
     }
     
     /// Recreate world tracking with new params
@@ -139,6 +155,7 @@ class EventHandler: ObservableObject {
                 PhysicalControllerManager.shared.resetProfiles()
                 
                 print("streaming started: \(alvrEvent.STREAMING_STARTED)")
+                activateAudioOutput()
                 delegate?.updateStreamingState(isStarted: true)
                 if !streamingActive {
                     streamingActive = true

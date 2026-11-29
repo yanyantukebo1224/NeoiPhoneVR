@@ -14,18 +14,9 @@ struct Main: App {
     var body: some Scene {
         WindowGroup {
             MetalView()
-                .overlay(alignment: .top) {
-                    Button {
-                        EventHandler.shared.resetOrientation()
-                    } label: {
-                        Label("Recenter", systemImage: "scope")
-                            .font(.system(size: 15, weight: .semibold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .background(.ultraThinMaterial, in: Capsule())
-                    }
-                    .padding(.top, 18)
-                    .frame(maxWidth: .infinity, alignment: .center)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    EventHandler.shared.resetOrientation()
                 }
                 .fullScreenCover(isPresented: $isLobbyPresented, content: {
                     LobbyView(isPresentedLobby: $isLobbyPresented)
