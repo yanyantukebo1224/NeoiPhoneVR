@@ -434,28 +434,51 @@ final class HandTrackingManager {
             let palmSpan = hypot(littleBase.x - indexBase.x, littleBase.y - indexBase.y)
             guard palmSpan >= 0.025, palmSpan <= 0.50 else { continue }
 
-            // MediaPipe z is wrist-relative and approximately image-normalized.
-            // Estimate global depth from a conservative 8 cm palm-width prior;
-            // then preserve the model's own per-joint depth rather than inventing
-            // curl-dependent offsets.
+            // MediaPipe world landmarks retain the model's 3D finger articulation
+            // in meters. Anchor their wrist to the camera ray using monocular palm
+            // scale, then use the metric landmark deltas instead of rebuilding every
+            // joint from 2D pixels (which flattened curls and distorted finger depth).
             let palmWidthMeters: Float = 0.080
             let depth = min(1.8, max(0.18, fx * palmWidthMeters / (palmSpan * imageWidth)))
-            let zScale = palmWidthMeters / palmSpan
+            let metric = result.worldLandmarks.indices.contains(handIndex) ? result.worldLandmarks[handIndex] : []
+            let hasMetricLandmarks = metric.count == 21
+            let metricSpan = hasMetricLandmarks ? simd_distance(
+                SIMD3<Float>(metric[5].x, metric[5].y, metric[5].z),
+                SIMD3<Float>(metric[17].x, metric[17].y, metric[17].z)
+            ) : 0
+            let metricScale = metricSpan > 0.0001 ? palmWidthMeters / metricSpan : palmWidthMeters / palmSpan
+            let wristU = wrist.x * imageWidth
+            let wristV = wrist.y * imageHeight
+            let wristAnchor = SIMD3<Float>(
+                (wristU - cx) * depth / fx,
+                -(wristV - cy) * depth / fy,
+                -depth
+            )
+            let metricWrist = hasMetricLandmarks
+                ? SIMD3<Float>(metric[0].x, metric[0].y, metric[0].z)
+                : SIMD3<Float>.zero
             var cameraPoints: [SIMD3<Float>] = []
             var normalizedPoints: [SIMD2<Float>] = []
 
-            for landmark in landmarks {
+            for (landmarkIndex, landmark) in landmarks.enumerated() {
                 let point2D = SIMD2<Float>(landmark.x, 1 - landmark.y)
                 normalizedPoints.append(point2D)
-                let u = landmark.x * imageWidth
-                let v = landmark.y * imageHeight
-                let relativeZ = (landmark.z - wrist.z) * zScale
-                let cameraZ = -depth - relativeZ
-                let point = SIMD3<Float>(
-                    (u - cx) * depth / fx,
-                    -(v - cy) * depth / fy,
-                    cameraZ
-                )
+                let point: SIMD3<Float>
+                if hasMetricLandmarks && metricSpan > 0.0001 {
+                    let metricPoint = SIMD3<Float>(metric[landmarkIndex].x, metric[landmarkIndex].y, metric[landmarkIndex].z)
+                    let delta = (metricPoint - metricWrist) * metricScale
+                    // MediaPipe camera-facing depth is converted to ARKit's -Z forward axis.
+                    point = wristAnchor + SIMD3<Float>(delta.x, delta.y, -delta.z)
+                } else {
+                    let u = landmark.x * imageWidth
+                    let v = landmark.y * imageHeight
+                    let relativeZ = (landmark.z - wrist.z) * palmWidthMeters / palmSpan
+                    point = SIMD3<Float>(
+                        (u - cx) * depth / fx,
+                        -(v - cy) * depth / fy,
+                        -depth - relativeZ
+                    )
+                }
                 cameraPoints.append(point)
             }
 
