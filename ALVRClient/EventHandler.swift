@@ -439,12 +439,11 @@ private final class PhysicalControllerManager {
         sendValue("/user/hand/\(side)/input/thumbstick/x", stick.x, binary: false)
         sendValue("/user/hand/\(side)/input/thumbstick/y", stick.y, binary: false)
         sendValue("/user/hand/\(side)/input/thumbstick/touch", simd_length(stick) > 0.01 ? 1 : 0, binary: true)
+        // MicroGamepad exposes only two face buttons; don't assume B/Y exist.
         let primary = slot == 0 ? pad.buttonX : pad.buttonA
-        let secondary = slot == 0 ? pad.buttonY : pad.buttonB
-        sendValue("/user/hand/\(side)/input/\(slot == 0 ? "x" : "a")/click", primary.value, binary: true)
-        sendValue("/user/hand/\(side)/input/\(slot == 0 ? "x" : "a")/touch", primary.isTouched ? 1 : 0, binary: true)
-        sendValue("/user/hand/\(side)/input/\(slot == 0 ? "y" : "b")/click", secondary.value, binary: true)
-        sendValue("/user/hand/\(side)/input/\(slot == 0 ? "y" : "b")/touch", secondary.isTouched ? 1 : 0, binary: true)
+        let primaryName = slot == 0 ? "x" : "a"
+        sendValue("/user/hand/\(side)/input/\(primaryName)/click", primary.value, binary: true)
+        sendValue("/user/hand/\(side)/input/\(primaryName)/touch", primary.isTouched ? 1 : 0, binary: true)
         sendValue("/user/hand/\(side)/input/menu/click", pad.buttonMenu.value, binary: true)
         if let options = pad.buttonOptions {
             sendValue("/user/hand/\(side)/input/system/click", options.value, binary: true)
@@ -530,7 +529,7 @@ private final class PhysicalControllerManager {
         ))
         let headPoint = SIMD3<Float>(headPosition.0, headPosition.1, headPosition.2)
         let profileID = pathID("/interaction_profiles/oculus/touch_controller")
-        let joyCons = controllers.filter { $0.extendedGamepad != nil && joyConSide($0) != nil }
+        let joyCons = controllers.filter { ($0.extendedGamepad != nil || $0.microGamepad != nil) && joyConSide($0) != nil }
         let selected: [(GCController, Int)]
         if !joyCons.isEmpty {
             selected = joyCons.compactMap { controller in
@@ -538,7 +537,7 @@ private final class PhysicalControllerManager {
                 return (controller, side)
             }
         } else {
-            selected = controllers.filter { $0.extendedGamepad != nil }.prefix(2).enumerated().map { index, controller in
+            selected = controllers.filter { $0.extendedGamepad != nil || $0.microGamepad != nil }.prefix(2).enumerated().map { index, controller in
                 let side = controller.playerIndex == .index2 ? 1 :
                     (controller.playerIndex == .index1 ? 0 : index)
                 return (controller, side)

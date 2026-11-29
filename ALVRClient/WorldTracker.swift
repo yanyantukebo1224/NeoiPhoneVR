@@ -306,49 +306,53 @@ final class HandTrackingManager {
         isLoadingModel = true
         let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("hand_landmarker.task")
-        let finish: (URL?) -> Void = { [weak self] fileURL in
-            guard let self else { return }
-            defer { self.isLoadingModel = false }
-            guard let fileURL else {
-                print("MediaPipe model download failed")
-                return
-            }
-            do {
-                let options = HandLandmarkerOptions()
-                options.baseOptions.modelAssetPath = fileURL.path
-                options.baseOptions.delegate = .CPU
-                options.runningMode = .video
-                options.numHands = 2
-                options.minHandDetectionConfidence = 0.55
-                options.minHandPresenceConfidence = 0.50
-                options.minTrackingConfidence = 0.50
-                self.landmarker = try HandLandmarker(options: options)
-                print("MediaPipe HandLandmarker ready (2 hands, video mode)")
-            } catch {
-                print("MediaPipe model init failed: \(error.localizedDescription)")
-            }
-        }
-
         if FileManager.default.fileExists(atPath: cache.path) {
-            finish(cache)
+            initializeModel(at: cache)
             return
         }
-        URLSession.shared.downloadTask(with: modelURL) { temporaryURL, response, error in
-            guard error == nil, let temporaryURL,
-                  let http = response as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode) else {
-                finish(nil)
-                return
+
+        URLSession.shared.downloadTask(with: modelURL) { [weak self] temporaryURL, response, error in
+            guard let self else { return }
+            let validURL: URL?
+            if error == nil, let temporaryURL,
+               let http = response as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode) {
+                do {
+                    try? FileManager.default.removeItem(at: cache)
+                    try FileManager.default.moveItem(at: temporaryURL, to: cache)
+                    validURL = cache
+                } catch {
+                    print("MediaPipe model cache failed: \(error.localizedDescription)")
+                    validURL = nil
+                }
+            } else {
+                validURL = nil
+                print("MediaPipe model download failed: \(error?.localizedDescription ?? "bad HTTP response")")
             }
-            do {
-                try? FileManager.default.removeItem(at: cache)
-                try FileManager.default.moveItem(at: temporaryURL, to: cache)
-                finish(cache)
-            } catch {
-                print("MediaPipe model cache failed: \(error.localizedDescription)")
-                finish(nil)
+            // All model state is owned by the serial inference queue.
+            self.queue.async {
+                self.initializeModel(at: validURL)
             }
         }.resume()
+    }
+
+    private func initializeModel(at fileURL: URL?) {
+        defer { isLoadingModel = false }
+        guard let fileURL else { return }
+        do {
+            let options = HandLandmarkerOptions()
+            options.baseOptions.modelAssetPath = fileURL.path
+            options.baseOptions.delegate = .CPU
+            options.runningMode = .video
+            options.numHands = 2
+            options.minHandDetectionConfidence = 0.55
+            options.minHandPresenceConfidence = 0.50
+            options.minTrackingConfidence = 0.50
+            landmarker = try HandLandmarker(options: options)
+            print("MediaPipe HandLandmarker ready (2 hands, video mode)")
+        } catch {
+            print("MediaPipe model init failed: \(error.localizedDescription)")
+        }
     }
 
     private func makeBGRAImage(from source: CVPixelBuffer) throws -> CVPixelBuffer {

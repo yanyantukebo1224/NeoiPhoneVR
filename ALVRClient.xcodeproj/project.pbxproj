@@ -24,7 +24,6 @@
 		C5E5903C2B6379ED00328ED6 /* Preview Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = C5E5903B2B6379ED00328ED6 /* Preview Assets.xcassets */; };
 		C5E5903E2B6379EE00328ED6 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = C5E5903D2B6379EE00328ED6 /* Assets.xcassets */; };
 		D61E6FE02B71CE080076031A /* VideoHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = D61E6FDF2B71CE080076031A /* VideoHandler.swift */; };
-\t\tA7D91B1E9E6D4C7A8F102301 /* MediaPipeHandTracking.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7D91B1E9E6D4C7A8F102302 /* MediaPipeHandTracking.swift */; };
 \t\tA7D91B1E9E6D4C7A8F102303 /* MediaPipeTasksVision in Frameworks */ = {isa = PBXBuildFile; productRef = A7D91B1E9E6D4C7A8F102304 /* MediaPipeTasksVision */; };
 /* End PBXBuildFile section */
 
@@ -66,7 +65,6 @@
 		D61E6FDF2B71CE080076031A /* VideoHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoHandler.swift; sourceTree = "<group>"; };
 		D68FA8042B73D5DD0052B7FF /* ALVRClient.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = ALVRClient.xcconfig; sourceTree = "<group>"; };
 		D68FA8052B73D6260052B7FF /* Override.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Override.xcconfig; sourceTree = "<group>"; };
-\t\tA7D91B1E9E6D4C7A8F102302 /* MediaPipeHandTracking.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPipeHandTracking.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -127,7 +125,6 @@
 				C5E590312B6379ED00328ED6 /* ALVRClientApp.swift */,
 				5A945A8A2B88A12100CA1254 /* Renderer.swift */,
 				5AD6913C2B87B709002FB88C /* WorldTracker.swift */,
-\t\t\t\tA7D91B1E9E6D4C7A8F102302 /* MediaPipeHandTracking.swift */,
 				D61E6FDF2B71CE080076031A /* VideoHandler.swift */,
 				5A8969692B8D3EAA00C813EF /* EventHandler.swift */,
 				5A89696B2B8D41C500C813EF /* EventHandlerDelegate.swift */,
@@ -244,7 +241,6 @@
 				5A9CDC9A2B8FE9D0008CEE3C /* Binding.swift in Sources */,
 				5A2987952B8BF63B00220A7D /* CMQuaternion.swift in Sources */,
 				D61E6FE02B71CE080076031A /* VideoHandler.swift in Sources */,
-\t\t\t\tA7D91B1E9E6D4C7A8F102301 /* MediaPipeHandTracking.swift in Sources */,
 				5A89696C2B8D41C500C813EF /* EventHandlerDelegate.swift in Sources */,
 				C5E590322B6379ED00328ED6 /* ALVRClientApp.swift in Sources */,
 			);
