@@ -470,4 +470,23 @@ final class Renderer {
     }
     
 
+
+    /// Build the Metal pipeline used to display decoded ALVR video frames.
+    private class func buildRenderPipelineWithDevice(device: MTLDevice) throws -> MTLRenderPipelineState {
+        guard let library = device.makeDefaultLibrary(),
+              let vertexFunction = library.makeFunction(name: "mapTexture"),
+              let fragmentFunction = library.makeFunction(name: "displayTexture") else {
+            throw NSError(domain: "NeoiPhoneVR.VideoRenderer", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Missing video rendering Metal shaders"])
+        }
+
+        let pipelineDescriptor = MTLRenderPipelineDescriptor()
+        pipelineDescriptor.label = "RenderPipeline"
+        pipelineDescriptor.vertexFunction = vertexFunction
+        pipelineDescriptor.fragmentFunction = fragmentFunction
+        pipelineDescriptor.colorAttachments[0].pixelFormat = globalPixelFormat
+        pipelineDescriptor.depthAttachmentPixelFormat = .invalid
+        return try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
+    }
+
 }
