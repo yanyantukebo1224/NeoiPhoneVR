@@ -24,7 +24,7 @@
 		C5E5903C2B6379ED00328ED6 /* Preview Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = C5E5903B2B6379ED00328ED6 /* Preview Assets.xcassets */; };
 		C5E5903E2B6379EE00328ED6 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = C5E5903D2B6379EE00328ED6 /* Assets.xcassets */; };
 		D61E6FE02B71CE080076031A /* VideoHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = D61E6FDF2B71CE080076031A /* VideoHandler.swift */; };
-\t\tA7D91B1E9E6D4C7A8F102303 /* MediaPipeTasksVision in Frameworks */ = {isa = PBXBuildFile; productRef = A7D91B1E9E6D4C7A8F102304 /* MediaPipeTasksVision */; };
+		A7D91B1E9E6D4C7A8F102303 /* MediaPipeTasksVision in Frameworks */ = {isa = PBXBuildFile; productRef = A7D91B1E9E6D4C7A8F102304 /* MediaPipeTasksVision */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -73,7 +73,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				C588CC212B6BC7B200D00DF0 /* ALVRClientCore.xcframework in Frameworks */,
-\t\t\t\tA7D91B1E9E6D4C7A8F102303 /* MediaPipeTasksVision in Frameworks */,
+				A7D91B1E9E6D4C7A8F102303 /* MediaPipeTasksVision in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -175,6 +175,7 @@
 			);
 			name = ALVRClient;
 			packageProductDependencies = (
+				A7D91B1E9E6D4C7A8F102304 /* MediaPipeTasksVision */,
 			);
 			productName = ALVRClient;
 			productReference = C5E5902A2B6379ED00328ED6 /* ALVRClient.app */;
@@ -209,6 +210,9 @@
 			projectRoot = "";
 			targets = (
 				C5E590292B6379ED00328ED6 /* ALVRClient */,
+			);
+			packageReferences = (
+				A7D91B1E9E6D4C7A8F102305 /* XCRemoteSwiftPackageReference "mediapipe" */,
 			);
 		};
 /* End PBXProject section */
@@ -482,22 +486,22 @@
 			defaultConfigurationName = Release;
 		};
 /* Begin XCRemoteSwiftPackageReference section */
-\t\tA7D91B1E9E6D4C7A8F102305 /* XCRemoteSwiftPackageReference "mediapipe" */ = {
-\t\t\tisa = XCRemoteSwiftPackageReference;
-\t\t\trepositoryURL = "https://github.com/google-ai-edge/mediapipe";
-\t\t\trequirement = {
-\t\t\t\tbranch = master;
-\t\t\t\tkind = branch;
-\t\t\t};
-\t\t};
+		A7D91B1E9E6D4C7A8F102305 /* XCRemoteSwiftPackageReference "mediapipe" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/google-ai-edge/mediapipe";
+			requirement = {
+				branch = master;
+				kind = branch;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-\t\tA7D91B1E9E6D4C7A8F102304 /* MediaPipeTasksVision */ = {
-\t\t\tisa = XCSwiftPackageProductDependency;
-\t\t\tpackage = A7D91B1E9E6D4C7A8F102305 /* XCRemoteSwiftPackageReference "mediapipe" */;
-\t\t\tproductName = MediaPipeTasksVision;
-\t\t};
+		A7D91B1E9E6D4C7A8F102304 /* MediaPipeTasksVision */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A7D91B1E9E6D4C7A8F102305 /* XCRemoteSwiftPackageReference "mediapipe" */;
+			productName = MediaPipeTasksVision;
+		};
 /* End XCSwiftPackageProductDependency section */
 
 /* End XCConfigurationList section */
