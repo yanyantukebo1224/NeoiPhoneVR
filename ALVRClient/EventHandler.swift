@@ -179,7 +179,7 @@ class EventHandler: ObservableObject {
                         var rightPose = pose
                         rightPose.position.0 += 0.063 // HAX: each eyes can't have same positions
                         let viewFovsPtr = UnsafeMutablePointer<AlvrViewParams>.allocate(capacity: 2)
-                                viewFovsPtr[0] = AlvrViewParams(pose: leftPose, fov: rightFov)
+                                viewFovsPtr[0] = AlvrViewParams(pose: leftPose, fov: leftFov)
                                 viewFovsPtr[1] = AlvrViewParams(pose: rightPose, fov: rightFov)
 //                        let ipd = Float(0.063)
                         
