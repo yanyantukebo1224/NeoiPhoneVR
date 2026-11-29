@@ -318,6 +318,7 @@ private final class PhysicalControllerManager {
     static let shared = PhysicalControllerManager()
     private let lock = NSRecursiveLock()
     private var referenceAttitudes: [ObjectIdentifier: simd_quatf] = [:]
+    private var filteredAttitudes: [ObjectIdentifier: simd_quatf] = [:]
     private var sentProfiles: Set<Int> = []
     private var lastValues: [String: Float] = [:]
     private var observers: [NSObjectProtocol] = []
@@ -344,6 +345,7 @@ private final class PhysicalControllerManager {
         }
         let active = Set(connected.map { ObjectIdentifier($0) })
         referenceAttitudes = referenceAttitudes.filter { active.contains($0.key) }
+        filteredAttitudes = filteredAttitudes.filter { active.contains($0.key) }
     }
 
     private func pathID(_ path: String) -> UInt64 {
@@ -359,6 +361,15 @@ private final class PhysicalControllerManager {
         else { neoi_alvr_send_button_scalar(id, normalized) }
     }
 
+    /// Apply a radial deadzone while preserving the full useful stick range.
+    private func normalizedStick(_ x: Float, _ y: Float, deadzone: Float = 0.14) -> SIMD2<Float> {
+        let raw = SIMD2<Float>(min(1, max(-1, x)), min(1, max(-1, y)))
+        let magnitude = simd_length(raw)
+        guard magnitude > deadzone else { return .zero }
+        let scaledMagnitude = min(1, (magnitude - deadzone) / (1 - deadzone))
+        return simd_normalize(raw) * scaledMagnitude
+    }
+
     private func sendHandInputs(_ pad: GCExtendedGamepad, slot: Int) {
         let side = slot == 0 ? "left" : "right"
         let stick = slot == 0 ? pad.leftThumbstick : pad.rightThumbstick
@@ -367,16 +378,19 @@ private final class PhysicalControllerManager {
         let stickButton = slot == 0 ? pad.leftThumbstickButton : pad.rightThumbstickButton
         let dpadX = slot == 0 ? pad.dpad.xAxis.value : 0
         let dpadY = slot == 0 ? pad.dpad.yAxis.value : 0
-        let stickX = abs(stick.xAxis.value) > 0.08 ? stick.xAxis.value : dpadX
-        let stickY = abs(stick.yAxis.value) > 0.08 ? stick.yAxis.value : dpadY
-        sendValue("/user/hand/\(side)/input/thumbstick/x", stickX, binary: false)
-        sendValue("/user/hand/\(side)/input/thumbstick/y", stickY, binary: false)
+        let sourceX = abs(stick.xAxis.value) > 0.06 ? stick.xAxis.value : dpadX
+        let sourceY = abs(stick.yAxis.value) > 0.06 ? stick.yAxis.value : dpadY
+        let stickValue = normalizedStick(sourceX, sourceY)
+        sendValue("/user/hand/\(side)/input/thumbstick/x", stickValue.x, binary: false)
+        sendValue("/user/hand/\(side)/input/thumbstick/y", stickValue.y, binary: false)
         sendValue("/user/hand/\(side)/input/thumbstick/click", stickButton?.value ?? 0, binary: true)
-        sendValue("/user/hand/\(side)/input/thumbstick/touch", (abs(stick.xAxis.value) + abs(stick.yAxis.value) > 0.08) ? 1 : 0, binary: true)
-        sendValue("/user/hand/\(side)/input/trigger/value", trigger.value, binary: false)
-        sendValue("/user/hand/\(side)/input/trigger/click", trigger.isPressed ? 1 : 0, binary: true)
-        sendValue("/user/hand/\(side)/input/trigger/touch", trigger.isPressed || trigger.value > 0.02 ? 1 : 0, binary: true)
-        sendValue("/user/hand/\(side)/input/squeeze/value", shoulder.value, binary: false)
+        sendValue("/user/hand/\(side)/input/thumbstick/touch", simd_length(stickValue) > 0.01 ? 1 : 0, binary: true)
+        let triggerValue = min(1, max(0, trigger.value))
+        let squeezeValue = min(1, max(0, shoulder.value))
+        sendValue("/user/hand/\(side)/input/trigger/value", triggerValue, binary: false)
+        sendValue("/user/hand/\(side)/input/trigger/click", trigger.isPressed || triggerValue >= 0.92 ? 1 : 0, binary: true)
+        sendValue("/user/hand/\(side)/input/trigger/touch", triggerValue > 0.015 ? 1 : 0, binary: true)
+        sendValue("/user/hand/\(side)/input/squeeze/value", squeezeValue, binary: false)
         sendValue("/user/hand/\(side)/input/squeeze/click", shoulder.isPressed ? 1 : 0, binary: true)
         let primary = slot == 0 ? pad.buttonX : pad.buttonA
         let secondary = slot == 0 ? pad.buttonY : pad.buttonB
@@ -394,14 +408,28 @@ private final class PhysicalControllerManager {
     }
 
     private func sendGamepadInputs(_ controllers: [GCController]) {
-        let pads = controllers.compactMap { $0.extendedGamepad }
-        guard !pads.isEmpty else { return }
-        if pads.count == 1 {
-            sendHandInputs(pads[0], slot: 0)
-            sendHandInputs(pads[0], slot: 1)
+        let ordered = controllers
+            .filter { $0.extendedGamepad != nil }
+            .sorted {
+                let a = $0.playerIndex.rawValue
+                let b = $1.playerIndex.rawValue
+                if a == GCControllerPlayerIndex.indexUnset.rawValue { return false }
+                if b == GCControllerPlayerIndex.indexUnset.rawValue { return true }
+                return a < b
+            }
+        guard let first = ordered.first?.extendedGamepad else { return }
+
+        if ordered.count == 1 {
+            // A single standard gamepad represents a pair of virtual hands:
+            // left controls drive the left hand, right controls drive the right.
+            sendHandInputs(first, slot: 0)
+            sendHandInputs(first, slot: 1)
         } else {
-            sendHandInputs(pads[0], slot: 0)
-            sendHandInputs(pads[1], slot: 1)
+            for controller in ordered.prefix(2) {
+                guard let pad = controller.extendedGamepad else { continue }
+                let slot = controller.playerIndex == .index2 ? 1 : (controller.playerIndex == .index1 ? 0 : (controller === ordered.first ? 0 : 1))
+                sendHandInputs(pad, slot: slot)
+            }
         }
     }
 
@@ -420,8 +448,19 @@ private final class PhysicalControllerManager {
         let profileID = pathID("/interaction_profiles/oculus/touch_controller")
         var motions: [AlvrDeviceMotion] = []
 
-        for (index, controller) in controllers.prefix(2).enumerated() {
-            let slot = controller.playerIndex == .index2 ? 1 : index
+        let motionControllers = controllers.filter { $0.extendedGamepad != nil }
+        let selectedControllers: [(GCController, Int)]
+        if motionControllers.count == 1 {
+            // One gamepad supplies both hand poses; both remain independently addressable.
+            selectedControllers = [(motionControllers[0], 0), (motionControllers[0], 1)]
+        } else {
+            selectedControllers = motionControllers.prefix(2).enumerated().map { index, controller in
+                let slot = controller.playerIndex == .index2 ? 1 : (controller.playerIndex == .index1 ? 0 : index)
+                return (controller, slot)
+            }
+        }
+
+        for (controller, slot) in selectedControllers {
             let deviceID = pathID(slot == 0 ? "/user/hand/left" : "/user/hand/right")
             if !sentProfiles.contains(slot) {
                 alvr_send_active_interaction_profile(deviceID, profileID)
@@ -438,7 +477,12 @@ private final class PhysicalControllerManager {
                 let key = ObjectIdentifier(controller)
                 let reference = referenceAttitudes[key] ?? current
                 referenceAttitudes[key] = reference
-                relative = simd_normalize(simd_inverse(reference) * current)
+                let target = simd_normalize(simd_inverse(reference) * current)
+                // Smooth sensor noise without adding a long fixed delay.
+                let previous = filteredAttitudes[key] ?? target
+                let filtered = simd_normalize(simd_slerp(previous, target, 0.32))
+                filteredAttitudes[key] = filtered
+                relative = filtered
             }
 
             let worldRotation = simd_normalize(head * relative)

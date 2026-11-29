@@ -358,7 +358,7 @@ final class HandTrackingManager {
 
         for (name, joint) in jointNames {
             guard let point = try? observation.recognizedPoint(joint),
-                  point.confidence >= 0.22 else { continue }
+                  point.confidence >= 0.28 else { continue }
             points[name] = SIMD2(Float(point.location.x), Float(point.location.y))
             confidenceTotal += point.confidence
             confidenceCount += 1
@@ -367,7 +367,7 @@ final class HandTrackingManager {
         guard points["wrist"] != nil,
               points["indexMCP"] != nil,
               points["littleMCP"] != nil,
-              confidenceCount >= 12 else { return nil }
+              confidenceCount >= 14 else { return nil }
 
         let side: String
         switch observation.chirality {
@@ -399,7 +399,11 @@ final class HandTrackingManager {
         // monocular anthropometric prior, not a measured metric depth.
         let palmWidthPixels: Float
         if let index = points["indexMCP"], let little = points["littleMCP"] {
-            palmWidthPixels = max(8, simd_distance(index, little) * imageWidth)
+            let normalizedPalmSpan = simd_distance(index, little)
+            // Reject tiny/implausibly wide detections instead of turning them
+            // into unstable depth estimates and large 3D skeleton jumps.
+            guard normalizedPalmSpan >= 0.025, normalizedPalmSpan <= 0.42 else { return nil }
+            palmWidthPixels = max(8, normalizedPalmSpan * imageWidth)
         } else {
             return nil
         }
@@ -535,10 +539,23 @@ final class HandTrackingManager {
         let height = CVPixelBufferGetHeight(depthMap)
         let x = min(width - 1, max(0, Int(point.x * Float(width))))
         let y = min(height - 1, max(0, Int((1 - point.y) * Float(height))))
-        let row = baseAddress.advanced(by: y * CVPixelBufferGetBytesPerRow(depthMap))
-            .assumingMemoryBound(to: Float32.self)
-        let value = row[x]
-        return value.isFinite && value > 0.08 && value < 3.0 ? value : nil
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(depthMap)
+        var samples: [Float] = []
+        for dy in -1...1 {
+            let sampleY = min(height - 1, max(0, y + dy))
+            let row = baseAddress.advanced(by: sampleY * bytesPerRow)
+                .assumingMemoryBound(to: Float32.self)
+            for dx in -1...1 {
+                let sampleX = min(width - 1, max(0, x + dx))
+                let value = row[sampleX]
+                if value.isFinite && value > 0.08 && value < 3.0 {
+                    samples.append(value)
+                }
+            }
+        }
+        guard samples.count >= 3 else { return nil }
+        samples.sort()
+        return samples[samples.count / 2]
     }
 
     private func completeMissingLandmarks(_ points: inout [String: SIMD2<Float>], side: String) {
