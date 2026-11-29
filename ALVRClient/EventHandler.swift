@@ -6,6 +6,7 @@
 //
 
 import UIKit
+import simd
 
 class EventHandler: ObservableObject {
     enum ConnectionState {
@@ -182,8 +183,75 @@ class EventHandler: ObservableObject {
                                 viewFovsPtr[1] = AlvrViewParams(pose: rightPose, fov: rightFov)
 //                        let ipd = Float(0.063)
                         
-                        var viewParams = AlvrViewParams(pose: pose, fov: leftFov)
-                        alvr_send_tracking(timestamp, UnsafePointer(viewFovsPtr), &trackingMotion, 1, nil, nil)
+                        // ALVR expects two optional arrays of 26 global joint poses:
+                        // [left hand, right hand]. Buffers live through the synchronous C call.
+                        let handSnapshot = worldTracker.getHandTrackingSnapshot()
+                        let handPointers = UnsafeMutablePointer<UnsafePointer<AlvrPose>?>.allocate(capacity: 2)
+                        handPointers.initialize(repeating: nil, count: 2)
+                        var allocatedHandBuffers: [UnsafeMutablePointer<AlvrPose>] = []
+
+                        for hand in handSnapshot.hands {
+                            let handIndex = hand.chirality == "left" ? 0 : (hand.chirality == "right" ? 1 : -1)
+                            guard handIndex >= 0, hand.alvrSkeleton.count == 26 else { continue }
+
+                            let buffer = UnsafeMutablePointer<AlvrPose>.allocate(capacity: 26)
+                            allocatedHandBuffers.append(buffer)
+
+                            let childIndices: [Int: Int] = [
+                                0: 1, 1: 6,
+                                2: 3, 3: 4, 4: 5,
+                                6: 7, 7: 8, 8: 9, 9: 10,
+                                11: 12, 12: 13, 13: 14, 14: 15,
+                                16: 17, 17: 18, 18: 19, 19: 20,
+                                21: 22, 22: 23, 23: 24, 24: 25
+                            ]
+
+                            for jointIndex in 0..<26 {
+                                let point = hand.alvrSkeleton[jointIndex]
+                                let childIndex = childIndices[jointIndex] ?? max(0, jointIndex - 1)
+                                let direction = hand.alvrSkeleton[childIndex] - point
+                                let orientation: simd_quatf
+                                if simd_length(direction) > 0.0001 {
+                                    orientation = simd_quatf(
+                                        from: SIMD3<Float>(0, 1, 0),
+                                        to: simd_normalize(direction)
+                                    )
+                                } else {
+                                    orientation = simd_quatf(real: 1, imag: SIMD3<Float>(0, 0, 0))
+                                }
+
+                                let alvrOrientation = AlvrQuat(
+                                    x: orientation.imag.x,
+                                    y: orientation.imag.y,
+                                    z: orientation.imag.z,
+                                    w: orientation.real
+                                )
+                                buffer.advanced(by: jointIndex).initialize(
+                                    to: AlvrPose(
+                                        orientation: alvrOrientation,
+                                        position: (point.x, point.y, point.z)
+                                    )
+                                )
+                            }
+                            handPointers[handIndex] = UnsafePointer(buffer)
+                        }
+
+                        alvr_send_tracking(
+                            timestamp,
+                            UnsafePointer(viewFovsPtr),
+                            &trackingMotion,
+                            1,
+                            UnsafePointer(handPointers),
+                            nil
+                        )
+
+                        handPointers.deinitialize(count: 2)
+                        handPointers.deallocate()
+                        for buffer in allocatedHandBuffers {
+                            buffer.deinitialize(count: 26)
+                            buffer.deallocate()
+                        }
+                        viewFovsPtr.deallocate()
                     }
                     
                     // Send battery state every 30 secs
