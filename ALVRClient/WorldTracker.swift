@@ -133,6 +133,48 @@ struct HandTrackingSnapshot {
 
 /// One Euro low-pass filter. Low-speed jitter is damped while fast movement
 /// raises the cutoff so quick hand motions remain responsive.
+private final class OneEuroVector2 {
+    private var previousRaw: SIMD2<Float>?
+    private var filtered: SIMD2<Float>?
+    private var filteredDerivative = SIMD2<Float>(repeating: 0)
+    private var previousTime: TimeInterval?
+    private let minCutoff: Float = 1.8
+    private let beta: Float = 0.025
+    private let derivativeCutoff: Float = 1.0
+
+    func reset() {
+        previousRaw = nil
+        filtered = nil
+        filteredDerivative = .zero
+        previousTime = nil
+    }
+
+    func filter(_ value: SIMD2<Float>, timestamp: TimeInterval) -> SIMD2<Float> {
+        guard let previousRaw, let previousFiltered = filtered, let previousTime else {
+            self.previousRaw = value
+            self.filtered = value
+            self.previousTime = timestamp
+            return value
+        }
+        let dt = Float(min(0.1, max(1.0 / 120.0, timestamp - previousTime)))
+        let derivative = (value - previousRaw) / dt
+        let derivativeAlpha = Self.alpha(cutoff: derivativeCutoff, dt: dt)
+        filteredDerivative += (derivative - filteredDerivative) * derivativeAlpha
+        let cutoff = minCutoff + beta * simd_length(filteredDerivative)
+        let valueAlpha = Self.alpha(cutoff: cutoff, dt: dt)
+        let next = previousFiltered + (value - previousFiltered) * valueAlpha
+        self.previousRaw = value
+        self.filtered = next
+        self.previousTime = timestamp
+        return next
+    }
+
+    private static func alpha(cutoff: Float, dt: Float) -> Float {
+        let tau = 1.0 / (2.0 * Float.pi * max(0.01, cutoff))
+        return 1.0 / (1.0 + tau / dt)
+    }
+}
+
 private final class OneEuroVector3 {
     private var previousRaw: SIMD3<Float>?
     private var filtered: SIMD3<Float>?
@@ -196,6 +238,7 @@ final class HandTrackingManager {
     private var lastSubmittedTimestamp: TimeInterval = 0
     private let minimumFrameInterval: TimeInterval = 1.0 / 30.0
     private var filters: [String: OneEuroVector3] = [:]
+    private var filters2D: [String: OneEuroVector2] = [:]
     private var lastDetectedTimestamp: [String: TimeInterval] = [:]
 
     private let jointNames: [(String, VNHumanHandPoseObservation.JointName)] = [
@@ -266,6 +309,8 @@ final class HandTrackingManager {
         queue.async {
             self.filters.values.forEach { $0.reset() }
             self.filters.removeAll()
+            self.filters2D.values.forEach { $0.reset() }
+            self.filters2D.removeAll()
             self.lastDetectedTimestamp.removeAll()
             self.lastSubmittedTimestamp = 0
             self.lock.lock()
@@ -313,6 +358,16 @@ final class HandTrackingManager {
         case .left: side = "left"
         case .right: side = "right"
         @unknown default: side = "unknown"
+        }
+
+        // Smooth screen-space landmarks as well as 3D positions; the renderer
+        // and the ALVR skeleton therefore share the same filtered motion.
+        for name in Array(points.keys) {
+            guard let point = points[name] else { continue }
+            let key = "\(side).\(name)"
+            let filter = filters2D[key] ?? OneEuroVector2()
+            filters2D[key] = filter
+            points[name] = filter.filter(point, timestamp: timestamp)
         }
 
         // Use the index-to-little MCP span as a palm-width ruler. This is a
@@ -410,9 +465,11 @@ final class HandTrackingManager {
 
         // Expire stale filter keys to keep memory bounded during long sessions.
         lastDetectedTimestamp[side] = timestamp
-        for key in filters.keys where timestamp - (lastDetectedTimestamp[String(key.split(separator: ".").first ?? "")] ?? timestamp) > 1.0 {
+        for key in Array(filters.keys) where timestamp - (lastDetectedTimestamp[String(key.split(separator: ".").first ?? "")] ?? timestamp) > 1.0 {
             filters[key]?.reset()
             filters.removeValue(forKey: key)
+            filters2D[key]?.reset()
+            filters2D.removeValue(forKey: key)
         }
 
         return HandTrackingSnapshot.Hand(
