@@ -65,3 +65,30 @@ fragment half4 displayTexture(TextureMappingVertex mappingVertex [[ stage_in ]],
     
     return half4(color.r, color.g, color.b, 1.0);
 }
+
+
+// Stereo hand overlay. Vertices are already projected into each eye's clip space.
+struct HandMeshVertex {
+    float2 position;
+    float2 padding;
+    float4 color;
+};
+
+struct HandMeshVarying {
+    float4 position [[position]];
+    float4 color;
+};
+
+vertex HandMeshVarying handVertex(
+    const device HandMeshVertex *vertices [[buffer(0)]],
+    uint vertexID [[vertex_id]]
+) {
+    HandMeshVarying out;
+    out.position = float4(vertices[vertexID].position, 0.0, 1.0);
+    out.color = vertices[vertexID].color;
+    return out;
+}
+
+fragment half4 handFragment(HandMeshVarying in [[stage_in]]) {
+    return half4(in.color);
+}
