@@ -454,9 +454,6 @@ private final class PhysicalControllerManager {
         sendValue("/user/hand/\(side)/input/\(primaryName)/click", primary.value, binary: true)
         sendValue("/user/hand/\(side)/input/\(primaryName)/touch", primary.isTouched ? 1 : 0, binary: true)
         sendValue("/user/hand/\(side)/input/menu/click", pad.buttonMenu.value, binary: true)
-        if let options = pad.buttonOptions {
-            sendValue("/user/hand/\(side)/input/system/click", options.value, binary: true)
-        }
     }
 
     private func joyConSide(_ controller: GCController) -> Int? {
