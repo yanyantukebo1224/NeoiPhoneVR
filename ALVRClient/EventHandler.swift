@@ -437,7 +437,7 @@ private final class PhysicalControllerManager {
         } else {
             sendValue("/user/hand/right/input/system/click", pad.buttonMenu.value, binary: true)
             if let options = pad.buttonOptions {
-                sendValue("/user/hand/right/input/system/click", options.value, binary: true)
+                sendValue("/user/hand/right/input/menu/click", options.value, binary: true)
             }
         }
     }
@@ -546,10 +546,17 @@ private final class PhysicalControllerManager {
                 return (controller, side)
             }
         } else {
-            selected = controllers.filter { $0.extendedGamepad != nil || $0.microGamepad != nil }.prefix(2).enumerated().map { index, controller in
-                let side = controller.playerIndex == .index2 ? 1 :
-                    (controller.playerIndex == .index1 ? 0 : index)
-                return (controller, side)
+            let gamepads = controllers.filter { $0.extendedGamepad != nil || $0.microGamepad != nil }
+            if gamepads.count == 1, let controller = gamepads.first {
+                // Some iOS versions expose a paired Joy-Con set as one GCController.
+                // Inputs already feed both virtual hands; emit both poses too.
+                selected = [(controller, 0), (controller, 1)]
+            } else {
+                selected = gamepads.prefix(2).enumerated().map { index, controller in
+                    let side = controller.playerIndex == .index2 ? 1 :
+                        (controller.playerIndex == .index1 ? 0 : index)
+                    return (controller, side)
+                }
             }
         }
 
