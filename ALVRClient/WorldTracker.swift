@@ -563,8 +563,10 @@ final class HandTrackingManager {
         let thumbCMC = points["thumbCMC"] ?? wrist + (index - wrist) * 0.28
         points["thumbCMC"] = thumbCMC
         let thumbFallback = SIMD2<Float>(side == "left" ? -0.07 : 0.07, 0.025)
-        completeFinger("thumb", base: thumbCMC, fallbackDirection: thumbFallback)
-        if points["thumbMP"] == nil { points["thumbMP"] = thumbCMC + (points["thumbTip"]! - thumbCMC) * 0.35 }
+        let thumbTip = points["thumbTip"] ?? points["thumbIP"] ?? thumbCMC + thumbFallback
+        points["thumbTip"] = thumbTip
+        if points["thumbMP"] == nil { points["thumbMP"] = thumbCMC + (thumbTip - thumbCMC) * 0.38 }
+        if points["thumbIP"] == nil { points["thumbIP"] = thumbCMC + (thumbTip - thumbCMC) * 0.72 }
     }
 
     /// 0 = extended, 1 = curled.
