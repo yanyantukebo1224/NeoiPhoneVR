@@ -250,7 +250,15 @@ class EventHandler: ObservableObject {
                             for jointIndex in 0..<26 {
                                 let point = hand.alvrSkeleton[jointIndex]
                                 let childIndex = childIndices[jointIndex] ?? max(0, jointIndex - 1)
-                                let direction = hand.alvrSkeleton[childIndex] - point
+                                // Finger tips have no child. Their orientation must
+                                // continue along the incoming phalanx, not point backward.
+                                let terminalParents: [Int: Int] = [5: 4, 10: 9, 15: 14, 20: 19, 25: 24]
+                                let direction: SIMD3<Float>
+                                if let parentIndex = terminalParents[jointIndex] {
+                                    direction = point - hand.alvrSkeleton[parentIndex]
+                                } else {
+                                    direction = hand.alvrSkeleton[childIndex] - point
+                                }
                                 // Stable palm-plane frame prevents unconstrained roll on every joint.
                                 let wrist = hand.alvrSkeleton[1]
                                 let indexBase = hand.alvrSkeleton[7]
