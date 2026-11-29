@@ -232,9 +232,22 @@ class EventHandler: ObservableObject {
                                 let point = hand.alvrSkeleton[jointIndex]
                                 let childIndex = childIndices[jointIndex] ?? max(0, jointIndex - 1)
                                 let direction = hand.alvrSkeleton[childIndex] - point
-                                let orientation = simd_length(direction) > 0.0001
-                                    ? simd_quatf(from: SIMD3<Float>(0, 1, 0), to: simd_normalize(direction))
-                                    : simd_quatf(real: 1, imag: SIMD3<Float>.zero)
+                                // Stable palm-plane frame prevents unconstrained roll on every joint.
+                                let wrist = hand.alvrSkeleton[1]
+                                let indexBase = hand.alvrSkeleton[7]
+                                let littleBase = hand.alvrSkeleton[22]
+                                let palmAcross = littleBase - indexBase
+                                let palmForward = ((indexBase + littleBase) * 0.5) - wrist
+                                var palmNormal = simd_cross(palmAcross, palmForward)
+                                if simd_length(palmNormal) < 0.0001 { palmNormal = SIMD3<Float>(0, 0, 1) }
+                                else { palmNormal = simd_normalize(palmNormal) }
+                                let up = simd_length(direction) > 0.0001 ? simd_normalize(direction) : simd_normalize(palmForward)
+                                var right = simd_cross(up, palmNormal)
+                                if simd_length(right) < 0.0001 { right = SIMD3<Float>(1, 0, 0) }
+                                else { right = simd_normalize(right) }
+                                let normal = simd_normalize(simd_cross(right, up))
+                                let basis = simd_float3x3(columns: (right, up, normal))
+                                let orientation = simd_normalize(simd_quatf(basis))
                                 let alvrOrientation = AlvrQuat(
                                     x: orientation.imag.x, y: orientation.imag.y,
                                     z: orientation.imag.z, w: orientation.real
@@ -329,23 +342,45 @@ private final class PhysicalControllerManager {
         else { neoi_alvr_send_button_scalar(id, normalized) }
     }
 
-    private func sendGamepadInputs(_ pad: GCExtendedGamepad) {
-        sendValue("/user/hand/left/input/thumbstick/x", pad.leftThumbstick.xAxis.value, binary: false)
-        sendValue("/user/hand/left/input/thumbstick/y", pad.leftThumbstick.yAxis.value, binary: false)
-        sendValue("/user/hand/left/input/trigger/value", pad.leftTrigger.value, binary: false)
-        sendValue("/user/hand/left/input/squeeze/value", pad.leftShoulder.value, binary: false)
-        sendValue("/user/hand/left/input/x/click", pad.buttonX.value, binary: true)
-        sendValue("/user/hand/left/input/y/click", pad.buttonY.value, binary: true)
-        sendValue("/user/hand/left/input/menu/click", pad.buttonMenu.value, binary: true)
-
-        sendValue("/user/hand/right/input/thumbstick/x", pad.rightThumbstick.xAxis.value, binary: false)
-        sendValue("/user/hand/right/input/thumbstick/y", pad.rightThumbstick.yAxis.value, binary: false)
-        sendValue("/user/hand/right/input/trigger/value", pad.rightTrigger.value, binary: false)
-        sendValue("/user/hand/right/input/squeeze/value", pad.rightShoulder.value, binary: false)
-        sendValue("/user/hand/right/input/a/click", pad.buttonA.value, binary: true)
-        sendValue("/user/hand/right/input/b/click", pad.buttonB.value, binary: true)
-        if let options = pad.buttonOptions {
+    private func sendHandInputs(_ pad: GCExtendedGamepad, slot: Int) {
+        let side = slot == 0 ? "left" : "right"
+        let stick = slot == 0 ? pad.leftThumbstick : pad.rightThumbstick
+        let trigger = slot == 0 ? pad.leftTrigger : pad.rightTrigger
+        let shoulder = slot == 0 ? pad.leftShoulder : pad.rightShoulder
+        let stickButton = slot == 0 ? pad.leftThumbstickButton : pad.rightThumbstickButton
+        sendValue("/user/hand/\(side)/input/thumbstick/x", stick.xAxis.value, binary: false)
+        sendValue("/user/hand/\(side)/input/thumbstick/y", stick.yAxis.value, binary: false)
+        sendValue("/user/hand/\(side)/input/thumbstick/click", stickButton?.value ?? 0, binary: true)
+        sendValue("/user/hand/\(side)/input/thumbstick/touch", (abs(stick.xAxis.value) + abs(stick.yAxis.value) > 0.08) ? 1 : 0, binary: true)
+        sendValue("/user/hand/\(side)/input/trigger/value", trigger.value, binary: false)
+        sendValue("/user/hand/\(side)/input/trigger/click", trigger.isPressed ? 1 : 0, binary: true)
+        sendValue("/user/hand/\(side)/input/trigger/touch", trigger.isPressed || trigger.value > 0.02 ? 1 : 0, binary: true)
+        sendValue("/user/hand/\(side)/input/squeeze/value", shoulder.value, binary: false)
+        sendValue("/user/hand/\(side)/input/squeeze/click", shoulder.isPressed ? 1 : 0, binary: true)
+        let primary = slot == 0 ? pad.buttonX : pad.buttonA
+        let secondary = slot == 0 ? pad.buttonY : pad.buttonB
+        let primaryName = slot == 0 ? "x" : "a"
+        let secondaryName = slot == 0 ? "y" : "b"
+        sendValue("/user/hand/\(side)/input/\(primaryName)/click", primary.value, binary: true)
+        sendValue("/user/hand/\(side)/input/\(primaryName)/touch", primary.isTouched ? 1 : 0, binary: true)
+        sendValue("/user/hand/\(side)/input/\(secondaryName)/click", secondary.value, binary: true)
+        sendValue("/user/hand/\(side)/input/\(secondaryName)/touch", secondary.isTouched ? 1 : 0, binary: true)
+        if slot == 0 {
+            sendValue("/user/hand/left/input/menu/click", pad.buttonMenu.value, binary: true)
+        } else if let options = pad.buttonOptions {
             sendValue("/user/hand/right/input/system/click", options.value, binary: true)
+        }
+    }
+
+    private func sendGamepadInputs(_ controllers: [GCController]) {
+        let pads = controllers.compactMap { $0.extendedGamepad }
+        guard !pads.isEmpty else { return }
+        if pads.count == 1 {
+            sendHandInputs(pads[0], slot: 0)
+            sendHandInputs(pads[0], slot: 1)
+        } else {
+            sendHandInputs(pads[0], slot: 0)
+            sendHandInputs(pads[1], slot: 1)
         }
     }
 
@@ -354,7 +389,7 @@ private final class PhysicalControllerManager {
         defer { lock.unlock() }
         let controllers = GCController.controllers()
         guard !controllers.isEmpty else { return [] }
-        if let pad = controllers.first?.extendedGamepad { sendGamepadInputs(pad) }
+        sendGamepadInputs(controllers)
 
         let head = simd_normalize(simd_quatf(
             real: Float(headRotation.w),
