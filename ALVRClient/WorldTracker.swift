@@ -252,7 +252,7 @@ private final class OneEuroVector3 {
     }
 }
 
-final /// MediaPipe-based two-hand tracker. The model is fetched once into the app cache,
+/// MediaPipe-based two-hand tracker. The model is fetched once into the app cache,
 /// then video-mode inference keeps temporal palm/landmark tracking across frames.
 final class HandTrackingManager {
     static let shared = HandTrackingManager()
