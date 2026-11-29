@@ -6,12 +6,12 @@
 //
 
 import ARKit
-import CoreMotion
+import CoreMotion\nimport Vision\nimport CoreVideo\nimport simd
 
 final class WorldTracker: NSObject, ARSessionDelegate {
     private let dispatchQueue: DispatchQueue
     private let configuration: ARWorldTrackingConfiguration
-    private let arSession: ARSession
+    private let arSession: ARSession\n    private let handTracker = HandTrackingManager()
     
     #if DEBUG
     private var lastTickTime: Int64 = 0
@@ -42,7 +42,7 @@ final class WorldTracker: NSObject, ARSessionDelegate {
         arSession.delegate = self
     }
     
-    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {\n        handTracker.process(pixelBuffer: frame.capturedImage, timestamp: frame.timestamp)
         if isTrackOrientation {
             if let frameEuler = arSession.currentFrame?.camera.eulerAngles {
                 let r = frameEuler
@@ -93,7 +93,7 @@ final class WorldTracker: NSObject, ARSessionDelegate {
         arSession.pause()
     }
     
-    /// Get device position
+    /// Latest camera-space hand landmarks and per-finger curl estimates.\n    func getHandTrackingSnapshot() -> HandTrackingSnapshot {\n        return handTracker.snapshot()\n    }\n    \n    /// Get device position
     func getPosition() -> (Float, Float, Float) {
         return position
     }
@@ -108,5 +108,127 @@ final class WorldTracker: NSObject, ARSessionDelegate {
         let r = getRotation()
         
         return AlvrQuat.init(x: Float(r.x), y: Float(r.y), z: Float(r.z), w: Float(r.w))
+    }
+}
+
+
+import Vision
+import CoreVideo
+import simd
+
+/// A camera-space hand sample. Coordinates are normalized to [0, 1].
+/// This is intentionally 2D: a monocular RGB camera cannot provide reliable
+/// metric 3D joint positions without an additional depth/pose-estimation stage.
+struct HandTrackingSnapshot {
+    struct Hand {
+        let chirality: String
+        let joints: [String: SIMD2<Float>]
+        let fingerCurl: [String: Float]
+        let confidence: Float
+    }
+
+    let timestamp: TimeInterval
+    let hands: [Hand]
+}
+
+/// Runs Apple's Vision hand-pose detector away from the ARSession callback.
+/// The result contains 21 landmark points per detected hand when available.
+final class HandTrackingManager {
+    private let queue = DispatchQueue(label: "NeoiPhoneVR.HandTracking", qos: .userInitiated)
+    private let request: VNDetectHumanHandPoseRequest = {
+        let request = VNDetectHumanHandPoseRequest()
+        request.maximumHandCount = 2
+        return request
+    }()
+
+    private let lock = NSLock()
+    private var latestSnapshot = HandTrackingSnapshot(timestamp: 0, hands: [])
+
+    // Limit Vision work to 30 Hz; ARKit itself may deliver frames faster.
+    private var lastSubmittedTimestamp: TimeInterval = 0
+    private let minimumFrameInterval: TimeInterval = 1.0 / 30.0
+
+    private let jointNames: [(String, VNHumanHandPoseObservation.JointName)] = [
+        ("wrist", .wrist),
+        ("thumbCMC", .thumbCMC), ("thumbMP", .thumbMP), ("thumbIP", .thumbIP), ("thumbTip", .thumbTip),
+        ("indexMCP", .indexMCP), ("indexPIP", .indexPIP), ("indexDIP", .indexDIP), ("indexTip", .indexTip),
+        ("middleMCP", .middleMCP), ("middlePIP", .middlePIP), ("middleDIP", .middleDIP), ("middleTip", .middleTip),
+        ("ringMCP", .ringMCP), ("ringPIP", .ringPIP), ("ringDIP", .ringDIP), ("ringTip", .ringTip),
+        ("littleMCP", .littleMCP), ("littlePIP", .littlePIP), ("littleDIP", .littleDIP), ("littleTip", .littleTip)
+    ]
+
+    func process(pixelBuffer: CVPixelBuffer, timestamp: TimeInterval) {
+        guard timestamp - lastSubmittedTimestamp >= minimumFrameInterval else { return }
+        lastSubmittedTimestamp = timestamp
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
+            do {
+                try handler.perform([self.request])
+                let observations = self.request.results ?? []
+                let hands = observations.compactMap { self.makeHand(from: $0) }
+                let snapshot = HandTrackingSnapshot(timestamp: timestamp, hands: hands)
+                self.lock.lock()
+                self.latestSnapshot = snapshot
+                self.lock.unlock()
+            } catch {
+                // Keep the last valid sample; transient camera frames can fail.
+            }
+        }
+    }
+
+    func snapshot() -> HandTrackingSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return latestSnapshot
+    }
+
+    private func makeHand(from observation: VNHumanHandPoseObservation) -> HandTrackingSnapshot.Hand? {
+        var points: [String: SIMD2<Float>] = [:]
+        var confidenceTotal: Float = 0
+        var confidenceCount: Float = 0
+
+        for (name, joint) in jointNames {
+            guard let point = try? observation.recognizedPoint(joint),
+                  point.confidence >= 0.25 else { continue }
+            points[name] = SIMD2(Float(point.location.x), Float(point.location.y))
+            confidenceTotal += point.confidence
+            confidenceCount += 1
+        }
+
+        guard points["wrist"] != nil, confidenceCount >= 8 else { return nil }
+
+        let curls: [String: Float] = [
+            "thumb": curl(points["thumbCMC"], points["thumbMP"], points["thumbIP"]),
+            "index": curl(points["indexMCP"], points["indexPIP"], points["indexDIP"]),
+            "middle": curl(points["middleMCP"], points["middlePIP"], points["middleDIP"]),
+            "ring": curl(points["ringMCP"], points["ringPIP"], points["ringDIP"]),
+            "little": curl(points["littleMCP"], points["littlePIP"], points["littleDIP"])
+        ]
+
+        let side: String
+        switch observation.chirality {
+        case .left: side = "left"
+        case .right: side = "right"
+        @unknown default: side = "unknown"
+        }
+
+        return HandTrackingSnapshot.Hand(
+            chirality: side,
+            joints: points,
+            fingerCurl: curls,
+            confidence: confidenceTotal / confidenceCount
+        )
+    }
+
+    /// Returns 0 for an extended finger and 1 for a tightly curled finger.
+    private func curl(_ a: SIMD2<Float>?, _ b: SIMD2<Float>?, _ c: SIMD2<Float>?) -> Float {
+        guard let a, let b, let c else { return 0 }
+        let v1 = simd_normalize(a - b)
+        let v2 = simd_normalize(c - b)
+        let cosine = min(1, max(-1, simd_dot(v1, v2)))
+        let angle = acos(cosine)
+        return min(1, max(0, (Float.pi - angle) / Float.pi))
     }
 }
