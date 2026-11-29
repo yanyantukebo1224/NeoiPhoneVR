@@ -404,22 +404,8 @@ private final class PhysicalControllerManager {
         return simd_normalize(raw) * scaledMagnitude
     }
 
-    private func physicalJoyConTrigger(_ controller: GCController, slot: Int) -> Float? {
-        // Joy-Con halves are often exposed as MicroGamepad, which has no
-        // trigger properties. Read ZL/ZR from the physical profile.
-        let target = slot == 0 ? "zl" : "zr"
-        for (name, element) in controller.physicalInputProfile.elements {
-            let key = name.lowercased().replacingOccurrences(of: " ", with: "")
-            guard key.contains(target), let button = element as? GCControllerButtonInput else { continue }
-            return min(1, max(0, Float(button.value)))
-        }
-        return nil
-    }
-
-    private func sendHandInputs(_ pad: GCExtendedGamepad, controller: GCController, slot: Int) {
+    private func sendHandInputs(_ pad: GCExtendedGamepad, slot: Int) {
         let side = slot == 0 ? "left" : "right"
-        // Joy-Con halves may be exposed by iOS with either logical stick slot.
-        // Read the stick that is actually moving instead of assuming its profile side.
         let preferredStick = slot == 0 ? pad.leftThumbstick : pad.rightThumbstick
         let alternateStick = slot == 0 ? pad.rightThumbstick : pad.leftThumbstick
         let preferredMagnitude = abs(preferredStick.xAxis.value) + abs(preferredStick.yAxis.value)
@@ -437,8 +423,7 @@ private final class PhysicalControllerManager {
         sendValue("/user/hand/\(side)/input/thumbstick/y", stickValue.y, binary: false)
         sendValue("/user/hand/\(side)/input/thumbstick/click", stickButton?.value ?? 0, binary: true)
         sendValue("/user/hand/\(side)/input/thumbstick/touch", simd_length(stickValue) > 0.01 ? 1 : 0, binary: true)
-        let triggerValue = physicalJoyConTrigger(controller, slot: slot)
-            ?? min(1, max(0, trigger.value))
+        let triggerValue = min(1, max(0, trigger.value))
         let squeezeValue = min(1, max(0, shoulder.value))
         sendValue("/user/hand/\(side)/input/trigger/value", triggerValue, binary: false)
         sendValue("/user/hand/\(side)/input/trigger/click", trigger.isPressed || triggerValue >= 0.92 ? 1 : 0, binary: true)
@@ -466,18 +451,12 @@ private final class PhysicalControllerManager {
         }
     }
 
-    private func sendMicroInputs(_ pad: GCMicroGamepad, controller: GCController, slot: Int) {
+    private func sendMicroInputs(_ pad: GCMicroGamepad, slot: Int) {
         let side = slot == 0 ? "left" : "right"
         let stick = normalizedStick(pad.dpad.xAxis.value, pad.dpad.yAxis.value)
         sendValue("/user/hand/\(side)/input/thumbstick/x", stick.x, binary: false)
         sendValue("/user/hand/\(side)/input/thumbstick/y", stick.y, binary: false)
         sendValue("/user/hand/\(side)/input/thumbstick/touch", simd_length(stick) > 0.01 ? 1 : 0, binary: true)
-        // MicroGamepad omits trigger properties; forward physical Joy-Con ZL/ZR.
-        let triggerValue = physicalJoyConTrigger(controller, slot: slot) ?? 0
-        sendValue("/user/hand/\(side)/input/trigger/value", triggerValue, binary: false)
-        sendValue("/user/hand/\(side)/input/trigger/click", triggerValue >= 0.5 ? 1 : 0, binary: true)
-        sendValue("/user/hand/\(side)/input/trigger/touch", triggerValue > 0.015 ? 1 : 0, binary: true)
-        // MicroGamepad exposes only two face buttons; don't assume B/Y exist.
         let primary = slot == 0 ? pad.buttonX : pad.buttonA
         let primaryName = slot == 0 ? "x" : "a"
         sendValue("/user/hand/\(side)/input/\(primaryName)/click", primary.value, binary: true)
@@ -509,9 +488,9 @@ private final class PhysicalControllerManager {
             for controller in joyCons {
                 guard let side = joyConSide(controller) else { continue }
                 if let pad = controller.extendedGamepad {
-                    sendHandInputs(pad, controller: controller, slot: side)
+                    sendHandInputs(pad, slot: side)
                 } else if let pad = controller.microGamepad {
-                    sendMicroInputs(pad, controller: controller, slot: side)
+                    sendMicroInputs(pad, slot: side)
                 }
             }
             return
@@ -527,21 +506,21 @@ private final class PhysicalControllerManager {
         guard let firstController = ordered.first else { return }
         guard let first = firstController.extendedGamepad else {
             if let micro = firstController.microGamepad {
-                sendMicroInputs(micro, controller: firstController, slot: 0)
-                sendMicroInputs(micro, controller: firstController, slot: 1)
+                sendMicroInputs(micro, slot: 0)
+                sendMicroInputs(micro, slot: 1)
             }
             return
         }
         if ordered.count == 1 {
-            sendHandInputs(first, controller: firstController, slot: 0)
-            sendHandInputs(first, controller: firstController, slot: 1)
+            sendHandInputs(first, slot: 0)
+            sendHandInputs(first, slot: 1)
         } else {
             for controller in ordered.prefix(2) {
                 let slot = controller.playerIndex == .index2 ? 1 : (controller.playerIndex == .index1 ? 0 : (controller === ordered.first ? 0 : 1))
                 if let pad = controller.extendedGamepad {
-                    sendHandInputs(pad, controller: controller, slot: slot)
+                    sendHandInputs(pad, slot: slot)
                 } else if let micro = controller.microGamepad {
-                    sendMicroInputs(micro, controller: controller, slot: slot)
+                    sendMicroInputs(micro, slot: slot)
                 }
             }
         }
@@ -594,42 +573,15 @@ private final class PhysicalControllerManager {
                 sentProfiles.insert(slot)
             }
 
-            let detectedHand = handSnapshot.hands.first { $0.chirality == (slot == 0 ? "left" : "right") }
-            let worldPosition: SIMD3<Float>
-            let worldRotation: simd_quatf
-
-            if let hand = detectedHand {
-                // Optical hand data updates the pose, but does not change the
-                // controller's identity or input source. Smooth reacquisition from
-                // the last stable pose instead of alternating pose sources.
-                let targetPosition = hand.controllerPosition
-                let targetRotation = hand.controllerOrientation
-                let previousPosition = filteredJoyConPositions[slot] ?? targetPosition
-                let previousRotation = filteredJoyConRotations[slot] ?? targetRotation
-                let nextPosition = previousPosition + (targetPosition - previousPosition) * 0.42
-                let nextRotation = simd_normalize(simd_slerp(previousRotation, targetRotation, 0.42))
-                filteredJoyConPositions[slot] = nextPosition
-                filteredJoyConRotations[slot] = nextRotation
-                lastOpticalHandPoseTime[slot] = CACurrentMediaTime()
-                worldPosition = nextPosition
-                worldRotation = nextRotation
-            } else if filteredJoyConPositions[slot] != nil {
-                // Hold the last known pose on temporary hand loss. Previously this
-                // branch immediately switched to an HMD-relative arm pose, causing
-                // visible controller/hand toggling whenever detection flickered.
-                worldPosition = filteredJoyConPositions[slot]!
-                worldRotation = filteredJoyConRotations[slot] ?? head
-            } else {
-                // No optical pose has ever been acquired: seed a stable neutral pose.
-                let localOffset = SIMD3<Float>(slot == 0 ? -0.22 : 0.22, -0.20, -0.32)
-                worldPosition = headPoint + simd_act(head, localOffset)
-                worldRotation = simd_normalize(head * simd_quatf(
-                    angle: slot == 0 ? -0.22 : 0.22,
-                    axis: SIMD3<Float>(0, 1, 0)
-                ))
-                filteredJoyConPositions[slot] = worldPosition
-                filteredJoyConRotations[slot] = worldRotation
-            }
+            // Controller tracking is deliberately independent from optical hand tracking.
+            // The hand skeleton is sent through alvr_send_tracking's hand array below;
+            // never substitute a hand pose for a controller device pose.
+            let localOffset = SIMD3<Float>(slot == 0 ? -0.22 : 0.22, -0.20, -0.32)
+            let worldPosition = headPoint + simd_act(head, localOffset)
+            let worldRotation = simd_normalize(head * simd_quatf(
+                angle: slot == 0 ? -0.22 : 0.22,
+                axis: SIMD3<Float>(0, 1, 0)
+            ))
 
             let orientation = AlvrQuat(
                 x: worldRotation.imag.x, y: worldRotation.imag.y,
