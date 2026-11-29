@@ -330,6 +330,9 @@ private final class PhysicalControllerManager {
         observers.append(NotificationCenter.default.addObserver(forName: .GCControllerDidConnect, object: nil, queue: nil) { [weak self] _ in self?.refreshControllers() })
         observers.append(NotificationCenter.default.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: nil) { [weak self] _ in self?.refreshControllers() })
         refreshControllers()
+        GCController.startWirelessControllerDiscovery { [weak self] in
+            self?.refreshControllers()
+        }
     }
 
     func resetProfiles() {
@@ -428,8 +431,14 @@ private final class PhysicalControllerManager {
         sendValue("/user/hand/\(side)/input/\(secondaryName)/touch", secondary.isTouched ? 1 : 0, binary: true)
         if slot == 0 {
             sendValue("/user/hand/left/input/menu/click", pad.buttonMenu.value, binary: true)
-        } else if let options = pad.buttonOptions {
-            sendValue("/user/hand/right/input/system/click", options.value, binary: true)
+            if let options = pad.buttonOptions {
+                sendValue("/user/hand/left/input/system/click", options.value, binary: true)
+            }
+        } else {
+            sendValue("/user/hand/right/input/system/click", pad.buttonMenu.value, binary: true)
+            if let options = pad.buttonOptions {
+                sendValue("/user/hand/right/input/system/click", options.value, binary: true)
+            }
         }
     }
 

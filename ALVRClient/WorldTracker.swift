@@ -3,8 +3,11 @@
 //  ALVRClient
 //
 
+import Foundation
 import ARKit
 import CoreMotion
+import CoreImage
+import CoreGraphics
 import MediaPipeTasksVision
 import CoreVideo
 import simd
