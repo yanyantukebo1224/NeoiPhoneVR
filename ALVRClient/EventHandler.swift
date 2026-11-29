@@ -22,7 +22,8 @@ class EventHandler: ObservableObject {
     
     var alvrInitialized = false
     var streamingActive = false
-    private var lastBatteryStateUpdateTime: Int64 = 0\n    private var lastHandDebugUpdateTime: Int64 = 0
+    private var lastBatteryStateUpdateTime: Int64 = 0
+    private var lastHandDebugUpdateTime: Int64 = 0
     private var worldTracker: WorldTracker? = nil
     private var alvrEvent: AlvrEvent = AlvrEvent()
     
