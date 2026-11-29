@@ -361,16 +361,18 @@ final class HandTrackingManager {
 
         for (name, joint) in jointNames {
             guard let point = try? observation.recognizedPoint(joint),
-                  point.confidence >= 0.28 else { continue }
+                  point.confidence >= 0.22 else { continue }
             points[name] = SIMD2(Float(point.location.x), Float(point.location.y))
             confidenceTotal += point.confidence
             confidenceCount += 1
         }
 
+        // A Joy-Con grip occludes part of the palm. Keep the three palm anchors
+        // mandatory, but allow a few hidden finger joints to be reconstructed.
         guard points["wrist"] != nil,
               points["indexMCP"] != nil,
               points["littleMCP"] != nil,
-              confidenceCount >= 14 else { return nil }
+              confidenceCount >= 12 else { return nil }
 
         let side: String
         switch observation.chirality {
@@ -379,14 +381,6 @@ final class HandTrackingManager {
         @unknown default: side = "unknown"
         }
         completeMissingLandmarks(&points, side: side)
-
-        let curls: [String: Float] = [
-            "thumb": curl(points["thumbCMC"], points["thumbMP"], points["thumbIP"]),
-            "index": curl(points["indexMCP"], points["indexPIP"], points["indexDIP"]),
-            "middle": curl(points["middleMCP"], points["middlePIP"], points["middleDIP"]),
-            "ring": curl(points["ringMCP"], points["ringPIP"], points["ringDIP"]),
-            "little": curl(points["littleMCP"], points["littlePIP"], points["littleDIP"])
-        ]
 
         // Smooth screen-space landmarks as well as 3D positions; the renderer
         // and the ALVR skeleton therefore share the same filtered motion.
@@ -397,6 +391,15 @@ final class HandTrackingManager {
             filters2D[key] = filter
             points[name] = filter.filter(point, timestamp: timestamp)
         }
+
+        // Compute flexion from filtered landmarks, not raw detector output.
+        let curls: [String: Float] = [
+            "thumb": curl(points["thumbCMC"], points["thumbMP"], points["thumbIP"]),
+            "index": curl(points["indexMCP"], points["indexPIP"], points["indexDIP"]),
+            "middle": curl(points["middleMCP"], points["middlePIP"], points["middleDIP"]),
+            "ring": curl(points["ringMCP"], points["ringPIP"], points["ringDIP"]),
+            "little": curl(points["littleMCP"], points["littlePIP"], points["littleDIP"])
+        ]
 
         // Use the index-to-little MCP span as a palm-width ruler. This is a
         // monocular anthropometric prior, not a measured metric depth.
@@ -614,14 +617,25 @@ final class HandTrackingManager {
             if points[dipName] == nil { points[dipName] = base + (tip - base) * 0.72 }
         }
 
-        completeFinger("index", base: index, fallbackDirection: SIMD2<Float>(0, 1))
-        completeFinger("middle", base: points["middleMCP"] ?? index + span * 0.58, fallbackDirection: SIMD2<Float>(0, 1))
-        completeFinger("ring", base: points["ringMCP"] ?? index + span * 0.82, fallbackDirection: SIMD2<Float>(0, 1))
-        completeFinger("little", base: little, fallbackDirection: SIMD2<Float>(0, 1))
+        let middleBase = points["middleMCP"] ?? index + span * 0.58
+        let ringBase = points["ringMCP"] ?? index + span * 0.82
+        func outward(_ base: SIMD2<Float>) -> SIMD2<Float> {
+            let direction = base - wrist
+            return simd_length(direction) > 0.0001
+                ? simd_normalize(direction) : SIMD2<Float>(0, 1)
+        }
+        completeFinger("index", base: index, fallbackDirection: outward(index))
+        completeFinger("middle", base: middleBase, fallbackDirection: outward(middleBase))
+        completeFinger("ring", base: ringBase, fallbackDirection: outward(ringBase))
+        completeFinger("little", base: little, fallbackDirection: outward(little))
 
         let thumbCMC = points["thumbCMC"] ?? wrist + (index - wrist) * 0.28
         points["thumbCMC"] = thumbCMC
-        let thumbFallback = SIMD2<Float>(side == "left" ? -0.07 : 0.07, 0.025)
+        // The thumb lies on the radial side of the palm; derive its fallback
+        // from the observed wrist/index/little geometry, not screen X.
+        let thumbFallbackRaw = (index - wrist) - span * 0.55
+        let thumbFallback = simd_length(thumbFallbackRaw) > 0.0001
+            ? simd_normalize(thumbFallbackRaw) * 0.07 : outward(index) * 0.07
         let thumbTip = points["thumbTip"] ?? points["thumbIP"] ?? thumbCMC + thumbFallback
         points["thumbTip"] = thumbTip
         if points["thumbMP"] == nil { points["thumbMP"] = thumbCMC + (thumbTip - thumbCMC) * 0.38 }

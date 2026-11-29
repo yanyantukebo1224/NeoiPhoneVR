@@ -376,7 +376,13 @@ private final class PhysicalControllerManager {
 
     private func sendHandInputs(_ pad: GCExtendedGamepad, slot: Int) {
         let side = slot == 0 ? "left" : "right"
-        let stick = slot == 0 ? pad.leftThumbstick : pad.rightThumbstick
+        // Joy-Con halves may be exposed by iOS with either logical stick slot.
+        // Read the stick that is actually moving instead of assuming its profile side.
+        let preferredStick = slot == 0 ? pad.leftThumbstick : pad.rightThumbstick
+        let alternateStick = slot == 0 ? pad.rightThumbstick : pad.leftThumbstick
+        let preferredMagnitude = abs(preferredStick.xAxis.value) + abs(preferredStick.yAxis.value)
+        let alternateMagnitude = abs(alternateStick.xAxis.value) + abs(alternateStick.yAxis.value)
+        let stick = alternateMagnitude > preferredMagnitude ? alternateStick : preferredStick
         let trigger = slot == 0 ? pad.leftTrigger : pad.rightTrigger
         let shoulder = slot == 0 ? pad.leftShoulder : pad.rightShoulder
         let stickButton = slot == 0 ? pad.leftThumbstickButton : pad.rightThumbstickButton
