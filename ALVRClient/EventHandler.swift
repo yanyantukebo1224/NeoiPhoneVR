@@ -396,7 +396,19 @@ private final class PhysicalControllerManager {
         return simd_normalize(raw) * scaledMagnitude
     }
 
-    private func sendHandInputs(_ pad: GCExtendedGamepad, slot: Int) {
+    private func physicalJoyConTrigger(_ controller: GCController, slot: Int) -> Float? {
+        // Joy-Con halves are often exposed as MicroGamepad, which has no
+        // trigger properties. Read ZL/ZR from the physical profile.
+        let target = slot == 0 ? "zl" : "zr"
+        for (name, element) in controller.physicalInputProfile.elements {
+            let key = name.lowercased().replacingOccurrences(of: " ", with: "")
+            guard key.contains(target), let button = element as? GCControllerButtonInput else { continue }
+            return min(1, max(0, Float(button.value)))
+        }
+        return nil
+    }
+
+    private func sendHandInputs(_ pad: GCExtendedGamepad, controller: GCController, slot: Int) {
         let side = slot == 0 ? "left" : "right"
         // Joy-Con halves may be exposed by iOS with either logical stick slot.
         // Read the stick that is actually moving instead of assuming its profile side.
@@ -417,7 +429,8 @@ private final class PhysicalControllerManager {
         sendValue("/user/hand/\(side)/input/thumbstick/y", stickValue.y, binary: false)
         sendValue("/user/hand/\(side)/input/thumbstick/click", stickButton?.value ?? 0, binary: true)
         sendValue("/user/hand/\(side)/input/thumbstick/touch", simd_length(stickValue) > 0.01 ? 1 : 0, binary: true)
-        let triggerValue = min(1, max(0, trigger.value))
+        let triggerValue = physicalJoyConTrigger(controller, slot: slot)
+            ?? min(1, max(0, trigger.value))
         let squeezeValue = min(1, max(0, shoulder.value))
         sendValue("/user/hand/\(side)/input/trigger/value", triggerValue, binary: false)
         sendValue("/user/hand/\(side)/input/trigger/click", trigger.isPressed || triggerValue >= 0.92 ? 1 : 0, binary: true)
@@ -445,12 +458,17 @@ private final class PhysicalControllerManager {
         }
     }
 
-    private func sendMicroInputs(_ pad: GCMicroGamepad, slot: Int) {
+    private func sendMicroInputs(_ pad: GCMicroGamepad, controller: GCController, slot: Int) {
         let side = slot == 0 ? "left" : "right"
         let stick = normalizedStick(pad.dpad.xAxis.value, pad.dpad.yAxis.value)
         sendValue("/user/hand/\(side)/input/thumbstick/x", stick.x, binary: false)
         sendValue("/user/hand/\(side)/input/thumbstick/y", stick.y, binary: false)
         sendValue("/user/hand/\(side)/input/thumbstick/touch", simd_length(stick) > 0.01 ? 1 : 0, binary: true)
+        // MicroGamepad omits trigger properties; forward physical Joy-Con ZL/ZR.
+        let triggerValue = physicalJoyConTrigger(controller, slot: slot) ?? 0
+        sendValue("/user/hand/\(side)/input/trigger/value", triggerValue, binary: false)
+        sendValue("/user/hand/\(side)/input/trigger/click", triggerValue >= 0.5 ? 1 : 0, binary: true)
+        sendValue("/user/hand/\(side)/input/trigger/touch", triggerValue > 0.015 ? 1 : 0, binary: true)
         // MicroGamepad exposes only two face buttons; don't assume B/Y exist.
         let primary = slot == 0 ? pad.buttonX : pad.buttonA
         let primaryName = slot == 0 ? "x" : "a"
@@ -483,9 +501,9 @@ private final class PhysicalControllerManager {
             for controller in joyCons {
                 guard let side = joyConSide(controller) else { continue }
                 if let pad = controller.extendedGamepad {
-                    sendHandInputs(pad, slot: side)
+                    sendHandInputs(pad, controller: controller, slot: side)
                 } else if let pad = controller.microGamepad {
-                    sendMicroInputs(pad, slot: side)
+                    sendMicroInputs(pad, controller: controller, slot: side)
                 }
             }
             return
@@ -501,21 +519,21 @@ private final class PhysicalControllerManager {
         guard let firstController = ordered.first else { return }
         guard let first = firstController.extendedGamepad else {
             if let micro = firstController.microGamepad {
-                sendMicroInputs(micro, slot: 0)
-                sendMicroInputs(micro, slot: 1)
+                sendMicroInputs(micro, controller: firstController, slot: 0)
+                sendMicroInputs(micro, controller: firstController, slot: 1)
             }
             return
         }
         if ordered.count == 1 {
-            sendHandInputs(first, slot: 0)
-            sendHandInputs(first, slot: 1)
+            sendHandInputs(first, controller: firstController, slot: 0)
+            sendHandInputs(first, controller: firstController, slot: 1)
         } else {
             for controller in ordered.prefix(2) {
                 let slot = controller.playerIndex == .index2 ? 1 : (controller.playerIndex == .index1 ? 0 : (controller === ordered.first ? 0 : 1))
                 if let pad = controller.extendedGamepad {
-                    sendHandInputs(pad, slot: slot)
+                    sendHandInputs(pad, controller: controller, slot: slot)
                 } else if let micro = controller.microGamepad {
-                    sendMicroInputs(micro, slot: slot)
+                    sendMicroInputs(micro, controller: controller, slot: slot)
                 }
             }
         }
