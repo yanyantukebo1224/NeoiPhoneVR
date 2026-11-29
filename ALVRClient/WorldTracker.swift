@@ -422,7 +422,7 @@ final class HandTrackingManager {
             let landmarks = result.landmarks[handIndex]
             guard landmarks.count == 21 else { continue }
             let label = result.handedness.indices.contains(handIndex)
-                ? result.handedness[handIndex].first?.categoryName.lowercased() ?? ""
+                ? (result.handedness[handIndex].first?.categoryName ?? "").lowercased()
                 : ""
             let side = label.contains("left") ? "left" : (label.contains("right") ? "right" : "")
             guard !side.isEmpty, !seenSides.contains(side) else { continue }
