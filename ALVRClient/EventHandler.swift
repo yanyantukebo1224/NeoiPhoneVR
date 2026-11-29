@@ -153,11 +153,11 @@ class EventHandler: ObservableObject {
                                 let summary = hands.map { hand in
                                     let curls = hand.fingerCurl
                                         .sorted { $0.key < $1.key }
-                                        .map { "\\($0.key)=\\(String(format: "%.2f", $0.value))" }
+                                        .map { "\($0.key)=\(String(format: "%.2f", $0.value))" }
                                         .joined(separator: ",")
-                                    return "\\(hand.chirality)(\\(hand.joints.count) joints, conf=\\(String(format: "%.2f", hand.confidence))): [\\(curls)]"
+                                    return "\(hand.chirality)(\(hand.alvrSkeleton.count)/26 joints, conf=\(String(format: "%.2f", hand.confidence)), depth=\(String(format: "%.2f", hand.estimatedDepth))m, sceneDepth=\(hand.usedSceneDepth)): [\(curls)]"
                                 }.joined(separator: " | ")
-                                print("Hand tracking: \\(summary)")
+                                print("Hand tracking: \(summary)")
                             }
                         }
 
