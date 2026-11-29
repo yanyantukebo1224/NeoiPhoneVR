@@ -6,7 +6,7 @@ import Foundation
 import VideoToolbox
 import AVKit
 
-let forceFastSecretTextureFormats = true
+let forceFastSecretTextureFormats = false
 
 let H264_NAL_TYPE_SPS = 7
 let HEVC_NAL_TYPE_VPS = 32
@@ -511,8 +511,11 @@ struct VideoHandler {
         
         if (codec == H264_NAL_TYPE_SPS) {
             err = initialNals.withUnsafeBytes { (b:UnsafeRawBufferPointer) in
-                let nalOffset0 = b.baseAddress!
-                let nalOffset1 = memmem(nalOffset0 + 4, b.count - 4, nalHeader, nalHeader.count)!
+                guard b.count > 8, let nalOffset0 = b.baseAddress,
+                      let nalOffset1 = memmem(nalOffset0 + 4, b.count - 4, nalHeader, nalHeader.count) else {
+                    print("H.264 configuration did not contain both SPS and PPS.")
+                    return -1
+                }
                 let nalLength0 = UnsafeRawPointer(nalOffset1) - nalOffset0 - 4
                 let nalLength1 = b.baseAddress! + b.count - UnsafeRawPointer(nalOffset1) - 4
 
@@ -794,7 +797,7 @@ struct VideoHandler {
                 pointer.advanced(by: offset + 3).pointee = UInt8((index.payloadSize      ) & 0xFF)
                 offset += 4
                 
-                pointer.advanced(by: offset).update(from: bytes.advanced(by: index.payloadStartOffset), count: blockBufferSize - offset)
+                pointer.advanced(by: offset).update(from: bytes.advanced(by: index.payloadStartOffset), count: index.payloadSize)
                 offset += index.payloadSize
             }
         }

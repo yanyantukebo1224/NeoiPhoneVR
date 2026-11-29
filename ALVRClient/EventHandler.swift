@@ -7,6 +7,7 @@
 
 import UIKit
 import simd
+import GameController
 
 class EventHandler: ObservableObject {
     enum ConnectionState {
@@ -25,6 +26,20 @@ class EventHandler: ObservableObject {
     var streamingActive = false
     private var lastBatteryStateUpdateTime: Int64 = 0
     private var lastHandDebugUpdateTime: Int64 = 0
+    private let pollingQueue = DispatchQueue(label: "NeoiPhoneVR.ALVR.EventPolling", qos: .userInteractive)
+    private let pollingLock = NSLock()
+    private var pollingStarted = false
+
+    func startPolling() {
+        pollingLock.lock()
+        guard !pollingStarted else { pollingLock.unlock(); return }
+        pollingStarted = true
+        pollingLock.unlock()
+        pollingQueue.async { [weak self] in
+            guard let self else { return }
+            while true { autoreleasepool { self.pollEvents() } }
+        }
+    }
     private var worldTracker: WorldTracker? = nil
     private var alvrEvent: AlvrEvent = AlvrEvent()
     
@@ -116,6 +131,7 @@ class EventHandler: ObservableObject {
                 hudMessageBuffer.deallocate()
             case ALVR_EVENT_STREAMING_STARTED.rawValue:
                 updateConnectionState(.connected)
+                PhysicalControllerManager.shared.resetProfiles()
                 
                 print("streaming started: \(alvrEvent.STREAMING_STARTED)")
                 delegate?.updateStreamingState(isStarted: true)
@@ -162,29 +178,34 @@ class EventHandler: ObservableObject {
                             }
                         }
 
-                        // YOLO?
-                        // Send new tracking
-                        let pose = AlvrPose(orientation: worldTracker.getQuaterionRotation(), position: worldTracker.getPosition())
-                        var trackingMotion = AlvrDeviceMotion(device_id: MetalView.Coordinator.deviceIdHead, pose: pose, linear_velocity: (0, 0, 0), angular_velocity: (0, 0, 0))
-                        let timestamp = mach_absolute_time()
-                        //print("sending tracking for timestamp \(timestamp)")
-                        
-                        let v: Float = 1.0
-                        let v2: Float = 1.0
-                        let leftAngles = atan(simd_float4(v, v, v, v))
-                        let rightAngles = atan(simd_float4(v2, v2, v2, v2))
-                        let leftFov = AlvrFov(left: -leftAngles.x, right: leftAngles.y, up: leftAngles.z, down: -leftAngles.w)
-                        let rightFov = AlvrFov(left: -rightAngles.x, right: rightAngles.y, up: rightAngles.z, down: -rightAngles.w)
+                        let headRotation = worldTracker.getRotation()
+                        let headPosition = worldTracker.getPosition()
+                        let pose = AlvrPose(orientation: worldTracker.getQuaterionRotation(), position: headPosition)
+                        // The C API expects nanoseconds; mach_absolute_time() returns raw ticks.
+                        let timestamp = DispatchTime.now().uptimeNanoseconds
+
+                        let angles = atan(simd_float4(1.0, 1.0, 1.0, 1.0))
+                        let leftFov = AlvrFov(left: -angles.x, right: angles.y, up: angles.z, down: -angles.w)
+                        let rightFov = AlvrFov(left: -angles.x, right: angles.y, up: angles.z, down: -angles.w)
                         let leftPose = pose
                         var rightPose = pose
-                        rightPose.position.0 += 0.063 // HAX: each eyes can't have same positions
+                        rightPose.position.0 += 0.063
                         let viewFovsPtr = UnsafeMutablePointer<AlvrViewParams>.allocate(capacity: 2)
-                                viewFovsPtr[0] = AlvrViewParams(pose: leftPose, fov: leftFov)
-                                viewFovsPtr[1] = AlvrViewParams(pose: rightPose, fov: rightFov)
-//                        let ipd = Float(0.063)
-                        
-                        // ALVR expects two optional arrays of 26 global joint poses:
-                        // [left hand, right hand]. Buffers live through the synchronous C call.
+                        viewFovsPtr[0] = AlvrViewParams(pose: leftPose, fov: leftFov)
+                        viewFovsPtr[1] = AlvrViewParams(pose: rightPose, fov: rightFov)
+
+                        var deviceMotions = [AlvrDeviceMotion(
+                            device_id: MetalView.Coordinator.deviceIdHead,
+                            pose: pose,
+                            linear_velocity: (0, 0, 0),
+                            angular_velocity: (0, 0, 0)
+                        )]
+                        deviceMotions.append(contentsOf: PhysicalControllerManager.shared.deviceMotions(
+                            headPosition: headPosition,
+                            headRotation: headRotation
+                        ))
+
+                        // Controller motion and hand skeletons are intentionally independent.
                         let handSnapshot = worldTracker.getHandTrackingSnapshot()
                         let handPointers = UnsafeMutablePointer<UnsafePointer<AlvrPose>?>.allocate(capacity: 2)
                         handPointers.initialize(repeating: nil, count: 2)
@@ -193,57 +214,41 @@ class EventHandler: ObservableObject {
                         for hand in handSnapshot.hands {
                             let handIndex = hand.chirality == "left" ? 0 : (hand.chirality == "right" ? 1 : -1)
                             guard handIndex >= 0, hand.alvrSkeleton.count == 26 else { continue }
-
                             let buffer = UnsafeMutablePointer<AlvrPose>.allocate(capacity: 26)
                             allocatedHandBuffers.append(buffer)
-
                             let childIndices: [Int: Int] = [
-                                0: 1, 1: 6,
-                                2: 3, 3: 4, 4: 5,
+                                0: 1, 1: 6, 2: 3, 3: 4, 4: 5,
                                 6: 7, 7: 8, 8: 9, 9: 10,
                                 11: 12, 12: 13, 13: 14, 14: 15,
                                 16: 17, 17: 18, 18: 19, 19: 20,
                                 21: 22, 22: 23, 23: 24, 24: 25
                             ]
-
                             for jointIndex in 0..<26 {
                                 let point = hand.alvrSkeleton[jointIndex]
                                 let childIndex = childIndices[jointIndex] ?? max(0, jointIndex - 1)
                                 let direction = hand.alvrSkeleton[childIndex] - point
-                                let orientation: simd_quatf
-                                if simd_length(direction) > 0.0001 {
-                                    orientation = simd_quatf(
-                                        from: SIMD3<Float>(0, 1, 0),
-                                        to: simd_normalize(direction)
-                                    )
-                                } else {
-                                    orientation = simd_quatf(real: 1, imag: SIMD3<Float>(0, 0, 0))
-                                }
-
+                                let orientation = simd_length(direction) > 0.0001
+                                    ? simd_quatf(from: SIMD3<Float>(0, 1, 0), to: simd_normalize(direction))
+                                    : simd_quatf(real: 1, imag: SIMD3<Float>.zero)
                                 let alvrOrientation = AlvrQuat(
-                                    x: orientation.imag.x,
-                                    y: orientation.imag.y,
-                                    z: orientation.imag.z,
-                                    w: orientation.real
+                                    x: orientation.imag.x, y: orientation.imag.y,
+                                    z: orientation.imag.z, w: orientation.real
                                 )
-                                buffer.advanced(by: jointIndex).initialize(
-                                    to: AlvrPose(
-                                        orientation: alvrOrientation,
-                                        position: (point.x, point.y, point.z)
-                                    )
-                                )
+                                buffer.advanced(by: jointIndex).initialize(to: AlvrPose(
+                                    orientation: alvrOrientation,
+                                    position: (point.x, point.y, point.z)
+                                ))
                             }
                             handPointers[handIndex] = UnsafePointer(buffer)
                         }
 
-                        alvr_send_tracking(
-                            timestamp,
-                            UnsafePointer(viewFovsPtr),
-                            &trackingMotion,
-                            1,
-                            UnsafePointer(handPointers),
-                            nil
-                        )
+                        deviceMotions.withUnsafeBufferPointer { motionBuffer in
+                            alvr_send_tracking(
+                                timestamp, UnsafePointer(viewFovsPtr),
+                                motionBuffer.baseAddress, UInt64(motionBuffer.count),
+                                UnsafePointer(handPointers), nil
+                            )
+                        }
 
                         handPointers.deinitialize(count: 2)
                         handPointers.deallocate()
@@ -268,5 +273,124 @@ class EventHandler: ObservableObject {
         } else {
             usleep(10000)
         }
+    }
+}
+
+
+/// Maps physical GameController input to ALVR controller paths while leaving
+/// Vision hand skeletons active as a separate tracking stream.
+private final class PhysicalControllerManager {
+    static let shared = PhysicalControllerManager()
+    private let lock = NSRecursiveLock()
+    private var referenceAttitudes: [ObjectIdentifier: simd_quatf] = [:]
+    private var sentProfiles: Set<Int> = []
+    private var lastValues: [String: Float] = [:]
+    private var observers: [NSObjectProtocol] = []
+
+    private init() {
+        GCController.shouldMonitorBackgroundEvents = true
+        observers.append(NotificationCenter.default.addObserver(forName: .GCControllerDidConnect, object: nil, queue: nil) { [weak self] _ in self?.refreshControllers() })
+        observers.append(NotificationCenter.default.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: nil) { [weak self] _ in self?.refreshControllers() })
+        refreshControllers()
+    }
+
+    func resetProfiles() {
+        lock.lock(); sentProfiles.removeAll(); lock.unlock()
+    }
+
+    private func refreshControllers() {
+        lock.lock()
+        defer { lock.unlock() }
+        let connected = GCController.controllers()
+        for (index, controller) in connected.prefix(2).enumerated() {
+            if controller.playerIndex == .indexUnset {
+                controller.playerIndex = index == 0 ? .index1 : .index2
+            }
+        }
+        let active = Set(connected.map { ObjectIdentifier($0) })
+        referenceAttitudes = referenceAttitudes.filter { active.contains($0.key) }
+    }
+
+    private func pathID(_ path: String) -> UInt64 {
+        path.withCString { alvr_path_string_to_id($0) }
+    }
+
+    private func sendValue(_ path: String, _ value: Float, binary: Bool) {
+        let normalized = binary ? (value >= 0.5 ? 1.0 : 0.0) : min(1.0, max(-1.0, value))
+        if let previous = lastValues[path], abs(previous - normalized) <= 0.01 { return }
+        lastValues[path] = normalized
+        let id = pathID(path)
+        if binary { neoi_alvr_send_button_binary(id, normalized >= 0.5) }
+        else { neoi_alvr_send_button_scalar(id, normalized) }
+    }
+
+    private func sendGamepadInputs(_ pad: GCExtendedGamepad) {
+        sendValue("/user/hand/left/input/thumbstick/x", pad.leftThumbstick.xAxis.value, binary: false)
+        sendValue("/user/hand/left/input/thumbstick/y", pad.leftThumbstick.yAxis.value, binary: false)
+        sendValue("/user/hand/left/input/trigger/value", pad.leftTrigger.value, binary: false)
+        sendValue("/user/hand/left/input/squeeze/value", pad.leftShoulder.value, binary: false)
+        sendValue("/user/hand/left/input/x/click", pad.buttonX.value, binary: true)
+        sendValue("/user/hand/left/input/y/click", pad.buttonY.value, binary: true)
+        sendValue("/user/hand/left/input/menu/click", pad.buttonMenu.value, binary: true)
+
+        sendValue("/user/hand/right/input/thumbstick/x", pad.rightThumbstick.xAxis.value, binary: false)
+        sendValue("/user/hand/right/input/thumbstick/y", pad.rightThumbstick.yAxis.value, binary: false)
+        sendValue("/user/hand/right/input/trigger/value", pad.rightTrigger.value, binary: false)
+        sendValue("/user/hand/right/input/squeeze/value", pad.rightShoulder.value, binary: false)
+        sendValue("/user/hand/right/input/a/click", pad.buttonA.value, binary: true)
+        sendValue("/user/hand/right/input/b/click", pad.buttonB.value, binary: true)
+        sendValue("/user/hand/right/input/system/click", pad.buttonOptions.value, binary: true)
+    }
+
+    func deviceMotions(headPosition: (Float, Float, Float), headRotation: CMQuaternion) -> [AlvrDeviceMotion] {
+        lock.lock()
+        defer { lock.unlock() }
+        let controllers = GCController.controllers()
+        guard !controllers.isEmpty else { return [] }
+        if let pad = controllers.first?.extendedGamepad { sendGamepadInputs(pad) }
+
+        let head = simd_normalize(simd_quatf(
+            real: Float(headRotation.w),
+            imag: SIMD3<Float>(Float(headRotation.x), Float(headRotation.y), Float(headRotation.z))
+        ))
+        let headPoint = SIMD3<Float>(headPosition.0, headPosition.1, headPosition.2)
+        let profileID = pathID("/interaction_profiles/oculus/touch_controller")
+        var motions: [AlvrDeviceMotion] = []
+
+        for (index, controller) in controllers.prefix(2).enumerated() {
+            let slot = controller.playerIndex == .index2 ? 1 : index
+            let deviceID = pathID(slot == 0 ? "/user/hand/left" : "/user/hand/right")
+            if !sentProfiles.contains(slot) {
+                alvr_send_active_interaction_profile(deviceID, profileID)
+                sentProfiles.insert(slot)
+            }
+
+            var relative = simd_quatf(real: 1, imag: SIMD3<Float>.zero)
+            if let attitude = controller.motion?.attitude {
+                let raw = attitude.quaternion
+                let current = simd_normalize(simd_quatf(
+                    real: Float(raw.w),
+                    imag: SIMD3<Float>(Float(raw.x), Float(raw.y), Float(raw.z))
+                ))
+                let key = ObjectIdentifier(controller)
+                let reference = referenceAttitudes[key] ?? current
+                referenceAttitudes[key] = reference
+                relative = simd_normalize(simd_inverse(reference) * current)
+            }
+
+            let worldRotation = simd_normalize(head * relative)
+            let localOffset = SIMD3<Float>(slot == 0 ? -0.22 : 0.22, -0.20, -0.32)
+            let worldPosition = headPoint + simd_act(head, localOffset)
+            let orientation = AlvrQuat(
+                x: worldRotation.imag.x, y: worldRotation.imag.y,
+                z: worldRotation.imag.z, w: worldRotation.real
+            )
+            let pose = AlvrPose(orientation: orientation, position: (worldPosition.x, worldPosition.y, worldPosition.z))
+            motions.append(AlvrDeviceMotion(
+                device_id: deviceID, pose: pose,
+                linear_velocity: (0, 0, 0), angular_velocity: (0, 0, 0)
+            ))
+        }
+        return motions
     }
 }

@@ -22,10 +22,11 @@ struct MetalView: UIViewRepresentable {
             mtkView.device = metalDevice
         }
         mtkView.framebufferOnly = false
-        mtkView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        mtkView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         mtkView.drawableSize = mtkView.frame.size
         mtkView.colorPixelFormat = globalPixelFormat
-        mtkView.enableSetNeedsDisplay = true
+        // Continuous rendering is required for streaming and tracking updates.
+        mtkView.enableSetNeedsDisplay = false
         mtkView.isPaused = false
         return mtkView
     }
@@ -46,6 +47,7 @@ struct MetalView: UIViewRepresentable {
             super.init()
             
             EventHandler.shared.delegate = self
+            EventHandler.shared.startPolling()
         }
         
         func updateStreamingState(isStarted: Bool) {
@@ -74,12 +76,7 @@ struct MetalView: UIViewRepresentable {
                 renderer.draw(drawable: drawable, renderPassDescriptor: renderPassDescriptor)
             }
             
-            // Exec in separated thread
-            let thread = Thread {// [weak self] in
-                EventHandler.shared.pollEvents()
-            }
-            thread.name = "Poll Events Thread"
-            thread.start()
+            // ALVR events are handled by the persistent polling queue.
         }
         
     }

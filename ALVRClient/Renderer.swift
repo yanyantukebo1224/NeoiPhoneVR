@@ -68,79 +68,53 @@ final class Renderer {
             fatalError("CVMetalTextureCacheCreate")
         }
         handRenderPipelineState = try? Renderer.buildHandRenderPipelineWithDevice(device: metalDevice)
+        videoFramePipelineState = try? Renderer.buildRenderPipelineWithDevice(device: metalDevice)
     }
     
     func draw(drawable: CAMetalDrawable, renderPassDescriptor: MTLRenderPassDescriptor) {
-        let commandBuffer = metalCommandQueue.makeCommandBuffer()!
-        
+        guard let commandBuffer = metalCommandQueue.makeCommandBuffer() else { return }
         framesRendered += 1
-        
-        var queuedFrame: QueuedFrame? = nil
-        if true {
-            let startPollTime = CACurrentMediaTime()
-            while true {
-                sched_yield()
-                objc_sync_enter(frameQueueLock)
-                queuedFrame = frameQueue.count > 0 ? frameQueue.removeFirst() : nil
-                objc_sync_exit(frameQueueLock)
-                if queuedFrame != nil {
-                    break
-                }
-                
-                // Recycle old frame with old timestamp/anchor (visionOS doesn't do timewarp for us?)
-                if lastQueuedFrame != nil {
-                    queuedFrame = lastQueuedFrame
-                    break
-                }
-                
-                if CACurrentMediaTime() - startPollTime > 0.002 {
-                    break
-                }
-            }
+        var frameToRender: QueuedFrame?
+        objc_sync_enter(frameQueueLock)
+        if !frameQueue.isEmpty {
+            frameToRender = frameQueue.removeFirst()
+            lastQueuedFrame = frameToRender
+        } else {
+            frameToRender = lastQueuedFrame
         }
-        
-        if queuedFrame != nil && lastSubmittedTimestamp != queuedFrame!.timestamp {
-            alvr_report_compositor_start(queuedFrame!.timestamp)
-        }
-        
-        if queuedFrame != nil {
-            objc_sync_enter(frameQueueLock)
-            framesSinceLastDecode += 1
-            objc_sync_exit(frameQueueLock)
-            
-            let vsyncTime = 1.0 / 60
-            let vsyncTimeNs = UInt64(vsyncTime * Double(NSEC_PER_SEC))
-            // let framePreviouslyPredictedPose = queuedFrame != nil ? lookupDeviceAnchorFor(timestamp: queuedFrame!.timestamp) : nil
-            
-            let semaphore = inFlightSemaphore
-            commandBuffer.addCompletedHandler { (_ commandBuffer)-> Swift.Void in
-                if queuedFrame != nil && self.lastSubmittedTimestamp != queuedFrame?.timestamp {
-                    let currentTimeNs = UInt64(CACurrentMediaTime() * Double(NSEC_PER_SEC))
-                    // print("Finished:", queuedFrame!.timestamp)
-                    alvr_report_submit(queuedFrame!.timestamp, vsyncTimeNs &- currentTimeNs)
-                    self.lastSubmittedTimestamp = queuedFrame!.timestamp
-                }
-                semaphore.signal()
+        objc_sync_exit(frameQueueLock)
+
+        if let frame = frameToRender, videoFramePipelineState != nil {
+            if lastSubmittedTimestamp != frame.timestamp {
+                alvr_report_compositor_start(frame.timestamp)
             }
-            
-            renderStreamingFrame(renderPassDescriptor: renderPassDescriptor, commandBuffer: commandBuffer, drawable: drawable, queuedFrame: queuedFrame!)
+            renderStreamingFrame(renderPassDescriptor: renderPassDescriptor, commandBuffer: commandBuffer, drawable: drawable, queuedFrame: frame)
             renderHandMeshes(renderPassDescriptor: renderPassDescriptor, commandBuffer: commandBuffer)
-            
-            commandBuffer.present(drawable)
-            commandBuffer.commit()
+        } else {
+            renderPassDescriptor.colorAttachments[0].loadAction = .clear
+            renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         }
+        commandBuffer.present(drawable)
+        commandBuffer.commit()
     }
-    
+
     func updateStreamingState(isStarted: Bool) {
         if isStarted {
-            videoFramePipelineState = try! Renderer.buildRenderPipelineWithDevice(device: metalDevice)
+            do { videoFramePipelineState = try Renderer.buildRenderPipelineWithDevice(device: metalDevice) }
+            catch { print("Failed to build video render pipeline: \(error)"); videoFramePipelineState = nil }
             framesSinceLastIDR = 0
             framesSinceLastDecode = 0
             
             lastIpd = 0.063 // What is it
         } else {
+            vtDecompressionSession?.invalidate()
             vtDecompressionSession = nil
             videoFormat = nil
+            objc_sync_enter(frameQueueLock)
+            frameQueue.removeAll()
+            frameQueueLastImageBuffer = nil
+            lastQueuedFrame = nil
+            objc_sync_exit(frameQueueLock)
             lastRequestedTimestamp = 0
             lastSubmittedTimestamp = 0
             framesRendered = 0
@@ -466,28 +440,28 @@ final class Renderer {
         
         let pixelBuffer = queuedFrame.imageBuffer
         
-        for i in 0...1 {
-            var textureOut: CVMetalTexture! = nil
-            var err: OSStatus = 0
-            let width = CVPixelBufferGetWidth(pixelBuffer)
-            let height = CVPixelBufferGetHeight(pixelBuffer)
-            if i == 0 {
-                err = CVMetalTextureCacheCreateTextureFromImage(
-                    nil, metalTextureCache, pixelBuffer, nil, .r8Unorm,
-                    width, height, 0, &textureOut);
-            } else {
-                err = CVMetalTextureCacheCreateTextureFromImage(
-                    nil, metalTextureCache, pixelBuffer, nil, .rg8Unorm,
-                    width/2, height/2, 1, &textureOut);
+        let planeCount = CVPixelBufferGetPlaneCount(pixelBuffer)
+        guard planeCount >= 2 else {
+            print("Unsupported decoded pixel buffer: expected two YCbCr planes, got \(planeCount)")
+            renderEncoder.endEncoding()
+            return
+        }
+        let formats = VideoHandler.getTextureTypesForFormat(CVPixelBufferGetPixelFormatType(pixelBuffer))
+        for plane in 0..<2 {
+            var textureOut: CVMetalTexture?
+            let status = CVMetalTextureCacheCreateTextureFromImage(
+                nil, metalTextureCache, pixelBuffer, nil, formats[plane],
+                CVPixelBufferGetWidthOfPlane(pixelBuffer, plane),
+                CVPixelBufferGetHeightOfPlane(pixelBuffer, plane),
+                plane, &textureOut
+            )
+            guard status == kCVReturnSuccess, let textureOut,
+                  let metalTexture = CVMetalTextureGetTexture(textureOut) else {
+                print("Metal texture creation failed for plane \(plane): \(status)")
+                renderEncoder.endEncoding()
+                return
             }
-            if err != 0 {
-                fatalError("CVMetalTextureCacheCreateTextureFromImage \(err)")
-            }
-            guard let metalTexture = CVMetalTextureGetTexture(textureOut) else {
-                fatalError("CVMetalTextureCacheCreateTextureFromImage")
-            }
-            
-            renderEncoder.setFragmentTexture(metalTexture, index: i)
+            renderEncoder.setFragmentTexture(metalTexture, index: plane)
         }
         
         renderEncoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: 1)

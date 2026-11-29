@@ -16,7 +16,8 @@ final class WorldTracker: NSObject, ARSessionDelegate {
     private let handTracker = HandTrackingManager.shared
 
     private var position: (Float, Float, Float) = (0, 1.6, 0)
-    private var rotation: CMQuaternion = .init()
+    private var rotation: CMQuaternion = CMQuaternion(x: 0, y: 0, z: 0, w: 1)
+    private let poseLock = NSLock()
     private let isTrackOrientation: Bool
     private let isTrackPosition: Bool
 
@@ -61,20 +62,20 @@ final class WorldTracker: NSObject, ARSessionDelegate {
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         handTracker.process(frame: frame)
 
+        var nextRotation: CMQuaternion?
+        var nextPosition: (Float, Float, Float)?
         if isTrackOrientation {
-            let q = simd_quatf(frame.camera.transform)
-            rotation = CMQuaternion(
-                x: Double(q.imag.x),
-                y: Double(q.imag.y),
-                z: Double(q.imag.z),
-                w: Double(q.real)
-            )
+            let q = simd_normalize(simd_quatf(frame.camera.transform))
+            nextRotation = CMQuaternion(x: Double(q.imag.x), y: Double(q.imag.y), z: Double(q.imag.z), w: Double(q.real))
         }
-
         if isTrackPosition {
             let p = frame.camera.transform.columns.3
-            position = (p.x, p.y + 1.0, p.z)
+            nextPosition = (p.x, p.y + 1.6, p.z)
         }
+        poseLock.lock()
+        if let nextRotation { rotation = nextRotation }
+        if let nextPosition { position = nextPosition }
+        poseLock.unlock()
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
@@ -104,12 +105,20 @@ final class WorldTracker: NSObject, ARSessionDelegate {
     }
 
     func getHandTrackingSnapshot() -> HandTrackingSnapshot { handTracker.snapshot() }
-    func getPosition() -> (Float, Float, Float) { position }
-    func getRotation() -> CMQuaternion { rotation }
+    func getPosition() -> (Float, Float, Float) {
+        poseLock.lock(); defer { poseLock.unlock() }
+        return position
+    }
+
+    func getRotation() -> CMQuaternion {
+        poseLock.lock(); defer { poseLock.unlock() }
+        return rotation
+    }
 
     func getQuaterionRotation() -> AlvrQuat {
         let r = getRotation()
-        return AlvrQuat(x: Float(r.x), y: Float(r.y), z: Float(r.z), w: Float(r.w))
+        let q = simd_normalize(simd_quatf(real: Float(r.w), imag: SIMD3<Float>(Float(r.x), Float(r.y), Float(r.z))))
+        return AlvrQuat(x: q.imag.x, y: q.imag.y, z: q.imag.z, w: q.real)
     }
 }
 
